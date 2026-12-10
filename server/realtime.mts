@@ -20,10 +20,26 @@ import {
 } from "../src/shared/protocol.ts";
 import { isActivity } from "../src/shared/activities.ts";
 import { BUBBLE_COOLDOWN_MS, sanitizeBubble } from "../src/shared/bubbles.ts";
+import {
+  clampToDanceFloor,
+  distanceToJukebox,
+  JUKEBOX_PRICE,
+  JUKEBOX_QUEUE_MAX,
+  JUKEBOX_QUERY_MAX,
+  JUKEBOX_SEARCH_COOLDOWN_MS,
+  JUKEBOX_SERVER_DISTANCE,
+  JUKEBOX_SESSION_MS,
+  onDanceFloor,
+  sanitizeVideo,
+  trackPosition,
+  type JukeboxRejectReason,
+  type JukeboxState,
+  type JukeboxTrack,
+  type JukeboxVideo,
+} from "../src/shared/jukebox.ts";
 import { sanitizeAppearance } from "../src/shared/appearance.ts";
 import {
-  COIN_INTERVAL_MS,
-  COINS_PER_INTERVAL,
+  DEFAULT_EARNING,
   hasItem,
   isCostumeId,
   isPetKind,
@@ -34,12 +50,15 @@ import {
   RENTAL_DURATION_MS,
   RENTAL_MAX_MS,
   SHOP_ITEM_BY_ID,
+  type EarningRate,
   type OwnedItem,
   type PetKind,
 } from "../src/shared/shop.ts";
-import { authSecret, verifyToken } from "../src/lib/auth/token.ts";
-import { MemoryStore, type Store } from "./db/store.mts";
+import { authSecret, GAME_TICKET_TTL_S, verifyToken } from "../src/lib/auth/token.ts";
+import type { AdminActionDoc } from "./db/schema.mts";
+import { MemoryStore, type AdminActionResult, type Store } from "./db/store.mts";
 import { gearOf, publicWallet, WalletStore, type StoredWallet } from "./wallets.mts";
+import { SearchError, searchYoutube } from "./youtube.mts";
 
 /** Mensagens por segundo aceitas de cada conexão (acima disso, descarta). */
 const MAX_MESSAGES_PER_SECOND = 60;
@@ -68,6 +87,8 @@ interface Client {
   connectedAt: number;
   /** Último balão de fala aceito (anti-spam). */
   lastBubbleAt: number;
+  /** Última busca de música aceita (anti-spam). */
+  lastSearchAt: number;
 }
 const clients = new Map<string, Client>();
 
@@ -131,6 +152,13 @@ async function sendChatHistory(id: string, client: Client, tableId: string) {
 
 // --- Lerocoins e loja ----------------------------------------------------
 
+/** Quanto se ganha por tempo online (o admin muda pela página de admin). */
+let earning: EarningRate = DEFAULT_EARNING;
+
+function walletMessage(wallet: StoredWallet, now: number): ServerMessage {
+  return { type: "wallet", wallet: publicWallet(wallet), serverNow: now, earning };
+}
+
 function clientsOfWallet(wallet: StoredWallet): Client[] {
   return [...clients.values()].filter((c) => c.state && c.wallet === wallet);
 }
@@ -140,7 +168,7 @@ function walletChanged(wallet: StoredWallet, now = Date.now()) {
   wallets.markDirty(wallet);
   const gear = gearOf(wallet, now);
   for (const c of clientsOfWallet(wallet)) {
-    send(c, { type: "wallet", wallet: publicWallet(wallet), serverNow: now });
+    send(c, walletMessage(wallet, now));
     const state = c.state!;
     if (state.ride !== gear.ride || state.pet !== gear.pet || state.costume !== gear.costume) {
       state.ride = gear.ride;
@@ -159,11 +187,11 @@ function walletTick() {
 
   for (const wallet of online) {
     let changed = false;
-    const intervals = Math.floor((now - wallet.lastAwardAt) / COIN_INTERVAL_MS);
+    const intervals = Math.floor((now - wallet.lastAwardAt) / earning.intervalMs);
     if (intervals > 0) {
-      wallet.coins += intervals * COINS_PER_INTERVAL;
-      wallet.lastAwardAt += intervals * COIN_INTERVAL_MS;
-      changed = true;
+      wallet.coins += intervals * earning.coins;
+      wallet.lastAwardAt += intervals * earning.intervalMs;
+      changed = earning.coins > 0;
     }
     const before = wallet.rentals.length;
     wallet.rentals = wallet.rentals.filter((r) => r.expiresAt > now);
@@ -175,6 +203,7 @@ function walletTick() {
     }
     if (changed) walletChanged(wallet, now);
   }
+  jukeboxTick(now);
 }
 
 function handleRent(client: Client, wallet: StoredWallet, itemId: unknown) {
@@ -274,6 +303,218 @@ function handleWear(wallet: StoredWallet, costume: unknown) {
   walletChanged(wallet, now);
 }
 
+// --- jukebox -------------------------------------------------------------
+
+/** Sessão paga da jukebox. O dono é a carteira (vale mesmo se reconectar). */
+interface JukeboxSession {
+  ownerKey: string;
+  ownerName: string;
+  expiresAt: number;
+  current: JukeboxTrack | null;
+  queue: JukeboxVideo[];
+}
+let jukebox: JukeboxSession | null = null;
+
+/** Se a duração é conhecida, a música troca sozinha um pouco depois de acabar. */
+const TRACK_END_GRACE_MS = 1500;
+
+function jukeboxView(): JukeboxState | null {
+  if (!jukebox) return null;
+  const owner = [...clients.values()].find((c) => c.state && c.wallet?.key === jukebox!.ownerKey);
+  return {
+    ownerId: owner?.state?.id ?? null,
+    ownerName: jukebox.ownerName,
+    expiresAt: jukebox.expiresAt,
+    current: jukebox.current ? { ...jukebox.current, video: { ...jukebox.current.video } } : null,
+    queue: jukebox.queue.map((v) => ({ ...v })),
+  };
+}
+
+function sendJukebox(client: Client) {
+  send(client, { type: "jukebox", jukebox: jukeboxView(), serverNow: Date.now() });
+}
+
+function broadcastJukebox() {
+  broadcast({ type: "jukebox", jukebox: jukeboxView(), serverNow: Date.now() });
+}
+
+function setDancing(state: PlayerState, dancing: boolean) {
+  if (state.dancing === dancing) return;
+  state.dancing = dancing;
+  broadcast({ type: "player-dance", id: state.id, dancing });
+}
+
+function rejectJukebox(client: Client, reason: JukeboxRejectReason) {
+  send(client, { type: "jukebox-rejected", reason });
+}
+
+const isJukeboxOwner = (wallet: StoredWallet) => jukebox !== null && jukebox.ownerKey === wallet.key;
+
+/** Toca a próxima da fila (ou para, se a fila acabou). */
+function nextTrack(now: number) {
+  if (!jukebox) return;
+  const next = jukebox.queue.shift();
+  jukebox.current = next ? { video: next, startedAt: now, pausedAt: null } : null;
+}
+
+/** Fim da sessão (o dono encerrou ou venceu): desliga a música e todo mundo para de dançar. */
+function endJukebox() {
+  if (!jukebox) return;
+  jukebox = null;
+  for (const c of clients.values()) if (c.state) setDancing(c.state, false);
+  broadcastJukebox();
+}
+
+/** Uma vez por segundo: vence a sessão e passa para a próxima música quando a atual acaba. */
+function jukeboxTick(now: number) {
+  if (!jukebox) return;
+  if (now >= jukebox.expiresAt) return endJukebox();
+  const track = jukebox.current;
+  const duration = track?.video.durationMs ?? 0;
+  if (track && track.pausedAt === null && duration > 0 && now - track.startedAt >= duration + TRACK_END_GRACE_MS) {
+    nextTrack(now);
+    broadcastJukebox();
+  }
+}
+
+function handleJukeboxPlay(client: Client, state: PlayerState, wallet: StoredWallet, rawVideo: unknown, mode: unknown) {
+  const video = sanitizeVideo(rawVideo);
+  if (!video) return rejectJukebox(client, "invalid");
+  const now = Date.now();
+
+  if (!jukebox) {
+    // Primeira música: paga a sessão. Precisa estar na frente da jukebox.
+    if (distanceToJukebox(state.x, state.y) > JUKEBOX_SERVER_DISTANCE) return rejectJukebox(client, "too-far");
+    if (wallet.coins < JUKEBOX_PRICE) return rejectJukebox(client, "no-coins");
+    wallet.coins -= JUKEBOX_PRICE;
+    jukebox = { ownerKey: wallet.key, ownerName: state.name, expiresAt: now + JUKEBOX_SESSION_MS, current: null, queue: [] };
+    walletChanged(wallet, now);
+    persist("carteira", wallets.flush());
+    persist(
+      "compra",
+      store.recordPurchase({
+        playerKey: wallet.key,
+        item: "jukebox",
+        pet: null,
+        price: JUKEBOX_PRICE,
+        kind: "new",
+        expiresAt: jukebox.expiresAt,
+        coinsAfter: wallet.coins,
+      }),
+    );
+  } else if (!isJukeboxOwner(wallet)) {
+    return rejectJukebox(client, "busy");
+  }
+
+  if (mode === "queue" && jukebox.current) {
+    if (jukebox.queue.length >= JUKEBOX_QUEUE_MAX) return rejectJukebox(client, "queue-full");
+    jukebox.queue.push(video);
+  } else {
+    jukebox.current = { video, startedAt: now, pausedAt: null };
+  }
+  broadcastJukebox();
+}
+
+function handleJukeboxControl(client: Client, wallet: StoredWallet, action: unknown) {
+  if (!jukebox) return rejectJukebox(client, "inactive");
+  if (!isJukeboxOwner(wallet)) return rejectJukebox(client, "not-owner");
+  const now = Date.now();
+  const track = jukebox.current;
+  switch (action) {
+    case "pause":
+      if (!track || track.pausedAt !== null) return;
+      track.pausedAt = trackPosition(track, now);
+      break;
+    case "resume":
+      if (!track || track.pausedAt === null) return;
+      track.startedAt = now - track.pausedAt;
+      track.pausedAt = null;
+      break;
+    case "skip":
+      nextTrack(now);
+      break;
+    case "end":
+      return endJukebox();
+    default:
+      return;
+  }
+  broadcastJukebox();
+}
+
+function handleJukeboxSeek(client: Client, wallet: StoredWallet, positionMs: unknown) {
+  if (!jukebox?.current || !isNum(positionMs)) return;
+  if (!isJukeboxOwner(wallet)) return rejectJukebox(client, "not-owner");
+  const track = jukebox.current;
+  const max = track.video.durationMs > 0 ? track.video.durationMs - 1000 : Number.MAX_SAFE_INTEGER;
+  const position = clamp(positionMs, 0, Math.max(0, max));
+  if (track.pausedAt !== null) track.pausedAt = position;
+  else track.startedAt = Date.now() - position;
+  broadcastJukebox();
+}
+
+function handleJukeboxRemove(client: Client, wallet: StoredWallet, index: unknown) {
+  if (!jukebox || !isNum(index)) return;
+  if (!isJukeboxOwner(wallet)) return rejectJukebox(client, "not-owner");
+  if (index < 0 || index >= jukebox.queue.length || !Number.isInteger(index)) return;
+  jukebox.queue.splice(index, 1);
+  broadcastJukebox();
+}
+
+/**
+ * O player de um cliente avisou que a música acabou ou não toca (vídeo bloqueado
+ * fora do YouTube). Vale só para a música atual e só de quem a está ouvindo (o dono
+ * ou quem está dançando); "acabou" só é aceito perto do fim, se a duração é conhecida.
+ */
+function handleJukeboxReport(client: Client, state: PlayerState, wallet: StoredWallet, videoId: unknown, event: unknown) {
+  const track = jukebox?.current;
+  if (!jukebox || !track || track.video.id !== videoId) return;
+  const owner = isJukeboxOwner(wallet);
+  if (!owner && !state.dancing) return;
+  const now = Date.now();
+  if (event === "ended") {
+    if (track.pausedAt !== null) return;
+    const duration = track.video.durationMs;
+    if (duration > 0 && trackPosition(track, now) < duration - 5000) return;
+  } else if (event === "error") {
+    // Um ouvinte só derruba a música se o dono não estiver online para isso.
+    if (!owner && jukeboxView()?.ownerId) return;
+  } else {
+    return;
+  }
+  nextTrack(now);
+  broadcastJukebox();
+}
+
+async function handleJukeboxSearch(id: string, client: Client, query: unknown, requestId: unknown) {
+  if (!isNum(requestId)) return;
+  const now = Date.now();
+  const text = String(query ?? "").trim().slice(0, JUKEBOX_QUERY_MAX);
+  if (!text) return send(client, { type: "jukebox-results", requestId, results: [] });
+  if (now - client.lastSearchAt < JUKEBOX_SEARCH_COOLDOWN_MS) {
+    return send(client, { type: "jukebox-results", requestId, results: [], error: "Calma! Espere um segundo entre as buscas." });
+  }
+  client.lastSearchAt = now;
+  try {
+    const results = await searchYoutube(text);
+    if (clients.get(id) === client) send(client, { type: "jukebox-results", requestId, results });
+  } catch (err) {
+    if (!(err instanceof SearchError)) console.warn("[youtube] erro na busca:", err);
+    const error = err instanceof SearchError ? err.message : "A busca no YouTube falhou.";
+    if (clients.get(id) === client) send(client, { type: "jukebox-results", requestId, results: [], error });
+  }
+}
+
+function handleDance(client: Client, state: PlayerState, on: unknown) {
+  if (!on) return setDancing(state, false);
+  if (!jukebox) return rejectJukebox(client, "inactive");
+  if (state.seatId) return;
+  // Uma pequena folga: o cliente pede ao pisar na borda da pista.
+  if (!onDanceFloor(state.x, state.y, 12)) return rejectJukebox(client, "not-on-floor");
+  Object.assign(state, clampToDanceFloor(state.x, state.y));
+  setActivity(state, null);
+  setDancing(state, true);
+}
+
 // --- regras --------------------------------------------------------------
 
 function freeSeat(state: PlayerState) {
@@ -300,6 +541,7 @@ function handleSit(id: string, client: Client, state: PlayerState, seatId: strin
   }
 
   const previousTable = tableOf(state);
+  setDancing(state, false);
   freeSeat(state);
   occupancy.set(seatId, state.id);
   state.seatId = seatId;
@@ -322,6 +564,21 @@ async function handleJoin(id: string, client: Client, msg: Extract<ClientMessage
   // Só entra quem fez login no site: o ingresso assinado diz a conta (chave e nome).
   const ticket = verifyToken(msg.ticket, "game", secret);
   if (!ticket) {
+    client.joining = false;
+    client.ws.close(CLOSE_UNAUTHORIZED, "unauthorized");
+    return;
+  }
+  // Conta bloqueada, excluída ou com as sessões encerradas pelo admin não entra.
+  let allowed: boolean;
+  try {
+    allowed = await store.accountAllowsJoin(ticket.sub, (ticket.exp - GAME_TICKET_TTL_S) * 1000);
+  } catch (err) {
+    console.warn("[db] falha ao conferir a conta:", err);
+    client.joining = false;
+    client.ws.close(1011, "storage unavailable");
+    return;
+  }
+  if (!allowed) {
     client.joining = false;
     client.ws.close(CLOSE_UNAUTHORIZED, "unauthorized");
     return;
@@ -360,13 +617,17 @@ async function handleJoin(id: string, client: Client, msg: Extract<ClientMessage
     anim: "idle",
     seatId: null,
     activity: null,
+    dancing: false,
     media: { mic: false, cam: false },
     ...gear,
   };
   const players = [...clients.values()].flatMap((c) => (c.state ? [c.state] : []));
   send(client, { type: "welcome", selfId: id, players, iceServers });
-  send(client, { type: "wallet", wallet: publicWallet(wallet), serverNow: now });
+  send(client, walletMessage(wallet, now));
   broadcast({ type: "player-joined", player: client.state }, id);
+  // O dono da jukebox voltou: todos precisam saber o novo id dele.
+  if (jukebox?.ownerKey === key) broadcastJukebox();
+  else sendJukebox(client);
 
   client.connectedAt = now;
   client.sessionId = store.playerJoined(key, id, { name, appearance }, now);
@@ -379,6 +640,7 @@ function handleLeave(id: string, client: Client) {
   if (!state || !wallet) return;
   freeSeat(state);
   broadcast({ type: "player-left", id });
+  if (jukebox?.ownerKey === wallet.key) broadcastJukebox();
   wallets.release(wallet.key);
   wallets.markDirty(wallet);
   if (sessionId) {
@@ -388,6 +650,90 @@ function handleLeave(id: string, client: Client) {
       sessionId.then((sid) => store.playerLeft(wallet.key, sid, position, client.connectedAt, Date.now())),
     );
   }
+}
+
+// --- ações do admin -------------------------------------------------------
+
+/** A cada quanto o servidor procura ações de admin pendentes no banco. */
+const ADMIN_POLL_MS = 2_000;
+let adminRun: Promise<void> | null = null;
+
+/** Desconecta todas as abas de um jogador (bloqueio, logout forçado, conta excluída). */
+function kickPlayer(key: string) {
+  for (const [id, c] of clients) {
+    if (c.wallet?.key !== key) continue;
+    clients.delete(id);
+    handleLeave(id, c);
+    c.state = null; // o "close" do socket não faz a saída de novo
+    c.wallet = null;
+    c.ws.close(CLOSE_UNAUTHORIZED, "revoked");
+  }
+}
+
+async function applyAdminAction(action: AdminActionDoc): Promise<AdminActionResult> {
+  const key = action.targetKey;
+  switch (action.type) {
+    case "grant-coins": {
+      const amount = action.amount;
+      if (!key || typeof amount !== "number" || !Number.isInteger(amount)) return { ok: false, error: "Ação inválida." };
+      const wallet = await wallets.acquire(key);
+      let coinsAfter: number;
+      try {
+        wallet.coins = Math.max(0, wallet.coins + amount);
+        coinsAfter = wallet.coins;
+        walletChanged(wallet);
+      } finally {
+        wallets.release(key);
+      }
+      await wallets.flush();
+      return { ok: true, coinsAfter };
+    }
+    case "set-earning": {
+      earning = await store.loadEarning();
+      const now = Date.now();
+      for (const c of clients.values()) if (c.state && c.wallet) send(c, walletMessage(c.wallet, now));
+      return { ok: true };
+    }
+    case "block":
+    case "end-sessions":
+    case "reset-password":
+      if (key) kickPlayer(key);
+      return { ok: true };
+    case "delete-user": {
+      if (!key) return { ok: false, error: "Ação inválida." };
+      kickPlayer(key);
+      await wallets.forget(key);
+      await store.deletePlayerData(key);
+      return { ok: true };
+    }
+    default:
+      // Papel, nome, desbloqueio: nada a fazer no jogo.
+      return { ok: true };
+  }
+}
+
+async function runAdminActions() {
+  try {
+    // Limite por rodada para não monopolizar o servidor; o resto fica para a próxima.
+    for (let i = 0; i < 50; i++) {
+      const action = await store.claimAdminAction();
+      if (!action) break;
+      let result: AdminActionResult;
+      try {
+        result = await applyAdminAction(action);
+      } catch (err) {
+        console.warn(`[admin] falha ao aplicar "${action.type}":`, err);
+        result = { ok: false, error: (err as Error).message || "Erro ao aplicar." };
+      }
+      await store.finishAdminAction(action._id, result);
+    }
+  } catch (err) {
+    console.warn("[admin] falha ao ler ações pendentes:", err);
+  }
+}
+
+function pollAdminActions() {
+  adminRun ??= runAdminActions().finally(() => (adminRun = null));
 }
 
 function handleMessage(id: string, client: Client, msg: ClientMessage) {
@@ -406,6 +752,8 @@ function handleMessage(id: string, client: Client, msg: ClientMessage) {
       if (state.seatId) return; // sentado não anda; precisa levantar antes
       state.x = clamp(msg.x, 0, WORLD_W);
       state.y = clamp(msg.y, 0, WORLD_H);
+      // Dançando, só anda dentro da pista.
+      if (state.dancing) Object.assign(state, clampToDanceFloor(state.x, state.y));
       state.facing = msg.facing;
       state.anim = msg.anim === "walk" ? "walk" : "idle";
       if (state.anim === "walk") setActivity(state, null); // andar interrompe a atividade
@@ -430,6 +778,7 @@ function handleMessage(id: string, client: Client, msg: ClientMessage) {
       if (msg.activity) {
         state.facing = "down";
         state.anim = "idle";
+        setDancing(state, false);
       }
       return setActivity(state, msg.activity);
     }
@@ -441,6 +790,21 @@ function handleMessage(id: string, client: Client, msg: ClientMessage) {
       broadcast({ type: "player-bubble", id, bubble });
       return;
     }
+    case "jukebox-search":
+      void handleJukeboxSearch(id, client, msg.query, msg.requestId);
+      return;
+    case "jukebox-play":
+      return handleJukeboxPlay(client, state, wallet, msg.video, msg.mode);
+    case "jukebox-control":
+      return handleJukeboxControl(client, wallet, msg.action);
+    case "jukebox-seek":
+      return handleJukeboxSeek(client, wallet, msg.positionMs);
+    case "jukebox-remove":
+      return handleJukeboxRemove(client, wallet, msg.index);
+    case "jukebox-report":
+      return handleJukeboxReport(client, state, wallet, msg.videoId, msg.event);
+    case "dance":
+      return handleDance(client, state, msg.on);
     case "sit":
       return handleSit(id, client, state, String(msg.seatId));
     case "stand":
@@ -558,6 +922,7 @@ export function createRealtimeServer(options: RealtimeOptions): RealtimeServer {
       sessionId: null,
       connectedAt: 0,
       lastBubbleAt: 0,
+      lastSearchAt: 0,
     };
     clients.set(id, client);
 
@@ -586,6 +951,24 @@ export function createRealtimeServer(options: RealtimeOptions): RealtimeServer {
   }, 15_000);
   const coinTimer = setInterval(walletTick, 1000);
 
+  // Ganho por tempo salvo pelo admin; até carregar, vale o padrão.
+  earning = DEFAULT_EARNING;
+  store
+    .loadEarning()
+    .then((saved) => (earning = saved))
+    .catch((err) => console.warn("[db] falha ao carregar o ganho por tempo; usando o padrão:", err));
+  // Antes de buscar ações novas, encerra as que ficaram pela metade num desligamento abrupto.
+  let adminTimer: NodeJS.Timeout | null = null;
+  let closing = false;
+  store
+    .failInterruptedAdminActions()
+    .catch((err) => console.warn("[admin] falha ao marcar ações interrompidas:", err))
+    .finally(() => {
+      if (closing) return;
+      pollAdminActions();
+      adminTimer = setInterval(pollAdminActions, ADMIN_POLL_MS);
+    });
+
   return {
     handleUpgrade(req, socket, head) {
       const origin = req.headers.origin ?? "";
@@ -600,6 +983,9 @@ export function createRealtimeServer(options: RealtimeOptions): RealtimeServer {
     async close() {
       clearInterval(heartbeat);
       clearInterval(coinTimer);
+      closing = true;
+      if (adminTimer) clearInterval(adminTimer);
+      await adminRun;
       // Fecha as sessões abertas antes de gravar as carteiras e desconectar do banco.
       const leaving = [...clients].flatMap(([id, c]) => (c.state && c.sessionId ? [{ id, c }] : []));
       const now = Date.now();

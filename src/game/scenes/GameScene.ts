@@ -12,11 +12,14 @@ import {
   TILESET_NAME,
 } from "../constants";
 import { FEET_OFFSET_Y } from "../entities/Character";
+import { JukeboxEffects } from "../entities/JukeboxEffects";
 import { Player } from "../entities/Player";
 import { RemotePlayer } from "../entities/RemotePlayer";
 import { createOfficeLayout, type Grid } from "../maps/officeLayout";
 import { getSession } from "../registry";
+import { setActionLabel } from "../input/touchInput";
 import { FollowPlayer } from "../systems/FollowPlayer";
+import { JukeboxInteraction } from "../systems/JukeboxInteraction";
 import { SeatInteraction } from "../systems/SeatInteraction";
 
 export interface GameSceneData {
@@ -38,6 +41,8 @@ const SPAWN_SPREAD_TILES = 2;
 export class GameScene extends Phaser.Scene {
   private player?: Player;
   private seats?: SeatInteraction;
+  private jukebox?: JukeboxInteraction;
+  private jukeboxEffects?: JukeboxEffects;
   private follow?: FollowPlayer;
   private session?: Session;
   private readonly remotes = new Map<string, RemotePlayer>();
@@ -78,6 +83,8 @@ export class GameScene extends Phaser.Scene {
 
     this.physics.add.collider(this.player, collisionLayer);
     this.seats = new SeatInteraction(this, this.player, session);
+    this.jukebox = new JukeboxInteraction(this, this.player, session);
+    this.jukeboxEffects = new JukeboxEffects(this, session);
     this.follow = new FollowPlayer(this.player, collisionLayer, session, this.seats, (id) =>
       this.remotes.get(id),
     );
@@ -92,7 +99,11 @@ export class GameScene extends Phaser.Scene {
     this.unsubscribers = [
       session.events.on("message", (msg) => this.handleServerMessage(msg)),
       session.events.on("status", (status) => {
-        if (status !== "open") this.clearRemotes();
+        if (status !== "open") {
+          this.clearRemotes();
+          // O servidor esquece a dança ao desconectar.
+          this.player?.setDancing(false);
+        }
       }),
     ];
     // A sessão pode ter recebido o "welcome" antes desta cena existir.
@@ -104,19 +115,26 @@ export class GameScene extends Phaser.Scene {
 
   update(time: number, delta: number) {
     const player = this.player;
-    if (!player || !this.seats || !this.follow) return;
+    if (!player || !this.seats || !this.follow || !this.jukebox) return;
 
     this.follow.beforeUpdate();
-    const locked = this.seats.update();
+    // O "E" é lido uma vez por quadro: as cadeiras têm prioridade, depois a jukebox/pista.
+    const interact = player.interactPressed();
+    const locked = this.seats.update(interact);
+    this.jukebox.update(interact && !this.seats.engaged, this.seats.engaged);
+    setActionLabel(this.seats.actionLabel ?? this.jukebox.actionLabel);
+    this.jukeboxEffects?.update(delta);
     // Andar (ou seguir alguém) interrompe a atividade.
     if (player.activity && (player.wantsToMove() || this.session?.getState().followTargetId)) {
       player.setActivity(null);
       this.session?.setActivity(null);
     }
     if (!locked && !this.follow.update(time, delta)) {
-      const { dx, dy } = player.readDirection();
+      const direction = player.readDirection();
+      const { dx, dy } = this.jukebox.constrain(direction.dx, direction.dy);
       player.move(dx, dy);
     }
+    this.jukebox.clamp();
     if (!player.seat) this.sendMovement(time);
   }
 
@@ -162,6 +180,10 @@ export class GameScene extends Phaser.Scene {
         if (msg.id === this.session?.getState().selfId) this.player?.setActivity(msg.activity);
         else this.remotes.get(msg.id)?.setActivity(msg.activity);
         break;
+      case "player-dance":
+        if (msg.id === this.session?.getState().selfId) this.player?.setDancing(msg.dancing);
+        else this.remotes.get(msg.id)?.setDancing(msg.dancing);
+        break;
       case "player-bubble":
         if (msg.id === this.session?.getState().selfId) this.player?.showBubble(msg.bubble);
         else this.remotes.get(msg.id)?.showBubble(msg.bubble);
@@ -186,6 +208,7 @@ export class GameScene extends Phaser.Scene {
     if (self) {
       this.player?.setSkin(ensureCharacterTexture(this, self.appearance, self.costume));
       this.player?.setGear(self.ride, self.pet);
+      this.player?.setDancing(self.dancing);
     }
     for (const id of Object.keys(state.players)) this.addRemote(id);
   }
@@ -306,6 +329,11 @@ export class GameScene extends Phaser.Scene {
     this.unsubscribers = [];
     this.seats?.destroy();
     this.seats = undefined;
+    this.jukebox?.destroy();
+    this.jukebox = undefined;
+    this.jukeboxEffects?.destroy();
+    this.jukeboxEffects = undefined;
+    setActionLabel(null);
     this.follow = undefined;
     this.clearRemotes();
     this.player?.destroy();

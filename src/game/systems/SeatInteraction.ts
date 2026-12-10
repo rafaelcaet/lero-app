@@ -4,7 +4,7 @@ import type { Session } from "@/session/Session";
 import type { Player } from "../entities/Player";
 import { OFFICE_SEATS, SEAT_BY_ID } from "../maps/officeSeats";
 import type { Seat } from "../maps/seats";
-import { isTouchDevice, setActionLabel } from "../input/touchInput";
+import { isTouchDevice } from "../input/touchInput";
 
 /** Um pouco menor que o limite do servidor, para o pedido nunca chegar "longe demais". */
 const INTERACT_DISTANCE = LIMITS.sitDistance - 16;
@@ -20,6 +20,10 @@ const REJECT_TEXT: Record<SitRejectReason, string> = {
  * depois da confirmação, garantindo que duas pessoas não ocupem a mesma cadeira.
  */
 export class SeatInteraction {
+  /** O que o botão de ação (celular) faria agora; null = nada com cadeiras. */
+  actionLabel: string | null = null;
+  /** Há uma cadeira em jogo (sentado, esperando o servidor ou perto de uma): o "E" é das cadeiras. */
+  engaged = false;
   private readonly prompt: Phaser.GameObjects.Text;
   private pendingSeatId: string | null = null;
   /** No celular a ação é um botão na tela, então o balão não mostra "[E]". */
@@ -66,33 +70,37 @@ export class SeatInteraction {
     this.unsubscribers = [offMessage, offStatus];
   }
 
-  /** Devolve true enquanto o jogador não pode andar (sentado ou aguardando o servidor). */
-  update(): boolean {
+  /**
+   * `interact` = "E" (ou o botão de ação) apertado neste quadro.
+   * Devolve true enquanto o jogador não pode andar (sentado ou aguardando o servidor).
+   */
+  update(interact: boolean): boolean {
     const { dx, dy } = this.player.readDirection();
-    const interact = this.player.interactPressed();
+    this.engaged = true;
 
     if (this.player.seat) {
       // Levanta com "E" ou ao tentar andar.
       if (interact || dx !== 0 || dy !== 0) {
         this.stand();
-        setActionLabel(null);
+        this.actionLabel = null;
       } else {
         this.showPrompt(this.player.x, this.player.y - 18, `${this.keyHint}Levantar`);
-        setActionLabel("Levantar");
+        this.actionLabel = "Levantar";
       }
       return true;
     }
 
     if (this.pendingSeatId) {
       this.prompt.setVisible(false);
-      setActionLabel(null);
+      this.actionLabel = null;
       return true;
     }
 
     const seat = this.nearestSeat();
     if (!seat) {
       this.prompt.setVisible(false);
-      setActionLabel(null);
+      this.actionLabel = null;
+      this.engaged = false;
       return false;
     }
 
@@ -100,7 +108,7 @@ export class SeatInteraction {
     const online = this.session.getState().selfId !== null;
     const label = !online ? "Conectando…" : occupied ? "Ocupada" : `${this.keyHint}Sentar`;
     this.showPrompt(seat.x, seat.y - 14, label, occupied || !online);
-    setActionLabel(online && !occupied ? "Sentar" : null);
+    this.actionLabel = online && !occupied ? "Sentar" : null;
 
     if (interact) {
       if (occupied) this.flash("Cadeira ocupada");
@@ -114,7 +122,6 @@ export class SeatInteraction {
   }
 
   destroy() {
-    setActionLabel(null);
     this.unsubscribers.forEach((off) => off());
     this.prompt.destroy();
   }

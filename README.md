@@ -36,6 +36,8 @@ Sem `MONGODB_URI` o jogo funciona, mas os dados ficam só em memória.
 | `chat_messages` | Chat de cada mesa — as últimas 50 mensagens aparecem para quem senta |
 | `direct_messages` | Mensagens diretas (DMs) entre jogadores |
 | `sessions` | Cada entrada no escritório: quando conectou, quando saiu, duração |
+| `admin_actions` | Histórico do painel de admin e fila de ações para o servidor do jogo |
+| `settings` | Ajustes do admin (ex.: ganho de Lerocoins por tempo) |
 
 Todas usam como identificador do jogador a chave da conta (`users.playerKey`). Ela fica
 só no servidor e no banco, nunca vai para o navegador nem para outros jogadores.
@@ -51,6 +53,29 @@ Para entrar no escritório é preciso ter conta (`/cadastro`) e fazer login (`/l
   conexão (código 4001) e a tela pede para entrar de novo.
 - Quem já jogava antes do login: ao criar a conta no mesmo navegador, a conta herda a
   carteira antiga (`lero:wallet-key`), com as Lerocoins e compras.
+
+## Admin
+
+Contas com papel **admin** veem o botão **Admin** ao lado da Loja, no jogo, que leva a
+`/admin` (para as outras contas a página não existe: 404). Lá dá para:
+
+- **Adicionar ou remover Lerocoins** de qualquer conta;
+- **Ajustar o ganho por tempo online** (quantas moedas a cada quantos segundos);
+- **Controlar contas**: tornar/remover admin, bloquear/desbloquear o acesso, encerrar
+  sessões (força novo login), redefinir senha, renomear e excluir (apaga carteira e itens);
+- Ver o **histórico** de tudo que os admins fizeram.
+
+A conta **`leroapp@admin.com`** é criada automaticamente no primeiro acesso às contas,
+com a senha inicial configurada no hash do servidor. Ela é sempre administradora e não
+pode ser rebaixada, bloqueada ou excluída. A senha pode ser alterada pelo painel e não
+é redefinida ao reiniciar. Sem MongoDB, a conta é recriada com a senha inicial ao reiniciar.
+Também é possível definir **`ADMIN_EMAILS`** (e-mails separados por vírgula, no site):
+essas contas são sempre admin. Depois, um admin pode promover outras pela página.
+
+Mudanças em carteiras e desconexões passam pelo servidor do jogo, que guarda as carteiras
+em memória: o site grava a ação em `admin_actions` e o servidor do jogo a aplica em até
+~2 s (por isso o site e o servidor do jogo precisam usar o mesmo banco). Sem MongoDB, isso
+só funciona com os dois no mesmo processo (`pnpm dev` / `pnpm start`).
 
 Em produção, defina **`AUTH_SECRET`** (32+ caracteres, ex.: `openssl rand -base64 32`)
 **com o mesmo valor** no site e no servidor do jogo. Sem ela, os dois se recusam a subir/
@@ -112,6 +137,7 @@ A Vercel não mantém WebSocket, então o servidor do jogo roda em outro serviç
 | `NEXT_PUBLIC_WS_URL` | `wss://SEU-SERVIDOR.onrender.com/ws` |
 | `AUTH_SECRET` | segredo do login (o mesmo do servidor do jogo) |
 | `MONGODB_URI` / `MONGODB_DB` | o mesmo banco do servidor do jogo (contas ficam em `users`) |
+| `ADMIN_EMAILS` | e-mails das contas que são sempre admin (opcional) |
 
 Depois faça **Redeploy** na Vercel: variáveis `NEXT_PUBLIC_*` entram no build.
 As configurações de *Build and Deployment* podem ficar no padrão.
@@ -135,14 +161,16 @@ ICE_SERVERS='[{"urls":"stun:stun.l.google.com:19302"},{"urls":"turn:turn.exemplo
 | `ICE_SERVERS` | STUN do Google | Servidores STUN/TURN (JSON) enviados aos clientes |
 | `ALLOWED_ORIGINS` | qualquer | Origens aceitas no WebSocket, separadas por vírgula |
 | `AUTH_SECRET` | — (obrigatória em produção) | Assina sessão e ingresso do jogo; igual no site e no servidor do jogo |
+| `ADMIN_EMAILS` | — | E-mails (separados por vírgula) das contas que são sempre admin (lido pelo site) |
 | `WALLETS_FILE` | `.data/wallets.json` | Onde o servidor salva as Lerocoins (vazio = só memória) |
 | `ALLOWED_DEV_ORIGINS` | — | Domínios externos liberados no `pnpm dev` |
 | `NEXT_PUBLIC_WS_URL` | mesma origem `/ws` | WebSocket em outro endereço, ex.: site na Vercel (build) |
+| `YOUTUBE_API_KEY` | — | Chave da YouTube Data API v3 para a busca da jukebox (sem ela, lê a página de busca do YouTube) |
 
 ## Lerocoins e loja
 
-- Cada jogador ganha **1 Lerocoin a cada 10 s online** (contado no servidor; várias abas da
-  mesma carteira não somam em dobro).
+- Cada jogador ganha **1 Lerocoin a cada 10 s online** por padrão — o admin pode mudar em
+  `/admin` (contado no servidor; várias abas da mesma carteira não somam em dobro).
 - Na **Loja** (canto superior esquerdo do jogo) dá para alugar por 1 hora: **bicicleta**
   (60, 1,6× mais rápido), **carro** (150, 2× mais rápido) e **mascote** (100: Pikachu,
   Squirtle, Charmander ou Bulbasaur, sorteado, que segue o dono). Alugar de novo soma
@@ -152,6 +180,24 @@ ICE_SERVERS='[{"urls":"stun:stun.l.google.com:19302"},{"urls":"turn:turn.exemplo
 - O servidor salva as carteiras em `WALLETS_FILE` a cada 30 s e ao desligar. No Fly.io o
   disco da máquina é apagado a cada deploy: para manter as moedas, monte um volume e aponte
   `WALLETS_FILE` para ele (ex.: `/data/wallets.json`).
+
+## Jukebox
+
+Na sala à direita do lounge há uma **jukebox** com uma **pista de dança** (6 × 6) logo abaixo.
+
+- Na frente da jukebox, **E** abre a janela de músicas: busca no YouTube (ou cole um link).
+- A primeira música custa **550 Lerocoins** e dá a jukebox ao jogador por **1 hora**. O dono
+  toca outras músicas ou monta uma fila e, na barra de controle, controla o tempo, pausa, pula
+  e ajusta o volume. Ninguém mais usa a jukebox até o dono **encerrar a sessão** (ou ela vencer).
+  Se o dono sair do escritório, a música continua e ele recupera o controle ao voltar.
+- Na pista, **E** começa a dançar: só quem dança ouve a música, e o personagem só anda dentro
+  da pista até parar (**E** de novo ou "Parar de dançar" na barra).
+- A busca roda no servidor do jogo. Com `YOUTUBE_API_KEY` usa a API oficial (cota diária do
+  Google); sem ela, lê a página de resultados do YouTube, o que pode quebrar se o YouTube mudar.
+  O som toca no navegador pelo player oficial do YouTube; vídeos que não permitem incorporação
+  são pulados.
+- O pagamento entra em `purchases` com `item: "jukebox"`. A sessão em si fica só na memória:
+  se o servidor reiniciar, a jukebox volta desligada.
 
 ## Limites conhecidos
 

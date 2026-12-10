@@ -1,5 +1,6 @@
 "use client";
 
+import Link from "next/link";
 import { useCallback, useEffect, useState } from "react";
 import { logout } from "@/app/(auth)/actions";
 import { resolveServerUrl, Session, unreadConversations } from "@/session/Session";
@@ -8,7 +9,9 @@ import type { Appearance } from "@/shared/appearance";
 import { DmComposeModal } from "@/components/dm/DmComposeModal";
 import { MiniPhone } from "@/components/dm/MiniPhone";
 import { PhoneChat } from "@/components/dm/PhoneChat";
-import { UsersIcon } from "@/components/icons";
+import { ShieldIcon, UsersIcon } from "@/components/icons";
+import { JukeboxBar } from "@/components/jukebox/JukeboxBar";
+import { JukeboxModal } from "@/components/jukebox/JukeboxModal";
 import { PlayerList } from "@/components/players/PlayerList";
 import { PlayerModal } from "@/components/players/PlayerModal";
 import { CoinCounter } from "@/components/shop/CoinCounter";
@@ -27,6 +30,7 @@ type Overlay =
   | { kind: "compose"; playerId: string }
   | { kind: "phone"; peerId: string | null }
   | { kind: "shop" }
+  | { kind: "jukebox" }
   | null;
 
 function readCollapsed(): boolean {
@@ -38,7 +42,18 @@ function readCollapsed(): boolean {
 }
 
 /** O escritório: jogo, barra lateral, chamada da mesa e mensagens diretas. */
-export function Office({ name, appearance, ticket }: { name: string; appearance: Appearance; ticket: string }) {
+export function Office({
+  name,
+  appearance,
+  ticket,
+  isAdmin,
+}: {
+  name: string;
+  appearance: Appearance;
+  ticket: string;
+  /** Mostra o botão Admin ao lado da loja (a página /admin confere o papel de novo). */
+  isAdmin: boolean;
+}) {
   // Construir a sessão não conecta; a conexão abre/fecha no efeito (seguro em Strict Mode).
   const [session] = useState(() => new Session(name, appearance, resolveServerUrl(), ticket));
   const state = useSessionState(session);
@@ -52,6 +67,9 @@ export function Office({ name, appearance, ticket }: { name: string; appearance:
     session.start();
     return () => session.stop();
   }, [session]);
+
+  // O jogador interagiu com a jukebox no jogo.
+  useEffect(() => session.events.on("open-jukebox", () => setOverlay({ kind: "jukebox" })), [session]);
 
   const closeOverlay = useCallback(() => setOverlay(null), []);
   const toggleCollapsed = () =>
@@ -97,10 +115,20 @@ export function Office({ name, appearance, ticket }: { name: string; appearance:
           )}
         </div>
 
-        {/* Canto superior esquerdo: Lerocoins e loja. */}
+        {/* Canto superior esquerdo: Lerocoins e loja (e, para admins, o painel). */}
         {state.wallet && (
-          <div className="absolute left-3 top-3">
-            <CoinCounter coins={state.wallet.coins} onOpenShop={() => setOverlay({ kind: "shop" })} />
+          <div className="absolute left-3 top-3 flex items-center gap-2">
+            <CoinCounter coins={state.wallet.coins} earning={state.earning} onOpenShop={() => setOverlay({ kind: "shop" })} />
+            {isAdmin && (
+              <Link
+                href="/admin"
+                title="Painel do admin"
+                onMouseDown={(e) => e.preventDefault()}
+                className="flex h-10 select-none items-center gap-1.5 rounded-full border border-aqua-500/40 bg-grape-900/95 pl-3 pr-3.5 font-display text-sm font-semibold text-aqua-200 shadow-lg outline-none transition-[color,background-color,border-color,transform] hover:border-aqua-400/70 hover:bg-grape-800/95 focus-visible:ring-2 focus-visible:ring-aqua-400/60 active:scale-95"
+              >
+                <ShieldIcon size={16} className="text-aqua-300" /> Admin
+              </Link>
+            )}
           </div>
         )}
 
@@ -122,6 +150,11 @@ export function Office({ name, appearance, ticket }: { name: string; appearance:
           </div>
         )}
         <TablePanel session={session} state={state} />
+
+        {/* Jukebox: controles do dono e música de quem está dançando na pista. */}
+        <div className={`absolute z-10 ${isTouch ? "left-3 top-16" : "bottom-4 left-4"}`}>
+          <JukeboxBar session={session} state={state} onOpenSearch={() => setOverlay({ kind: "jukebox" })} />
+        </div>
 
         {/* Celular/tablet: joystick e botão de ação na tela. Some com janelas abertas. */}
         {isTouch && !overlay && !listOpen && <TouchControls seated={seated} />}
@@ -194,6 +227,8 @@ export function Office({ name, appearance, ticket }: { name: string; appearance:
       {state.status === "unauthorized" && <SessionExpired />}
 
       {overlay?.kind === "shop" && <ShopModal session={session} state={state} onClose={closeOverlay} />}
+
+      {overlay?.kind === "jukebox" && <JukeboxModal session={session} state={state} onClose={closeOverlay} />}
 
       {overlay?.kind === "phone" && (
         <PhoneChat session={session} state={state} initialPeerId={overlay.peerId} onClose={closeOverlay} />

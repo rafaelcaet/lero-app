@@ -4,7 +4,7 @@
  */
 import { TILE_SIZE } from "../constants.ts";
 import { Tile, TILESET_TILE_COUNT } from "../maps/tiles.ts";
-import { createImage, darken, PixelCanvas, type RgbaImage } from "./pixelArt.ts";
+import { createImage, darken, lighten, PixelCanvas, type RgbaImage } from "./pixelArt.ts";
 
 /** Resolução da arte de cada tile, em pixels virtuais. */
 export const ART_SIZE = 16;
@@ -252,6 +252,102 @@ function bookshelf(c: PixelCanvas) {
   c.rect(1, 8, 14, 1, frame);
 }
 
+// --- jukebox (2 × 2 tiles) e pista de dança ------------------------------------
+
+/** Jukebox inteira em 32 × 32 pixels virtuais; cada tile recebe um quadrante. */
+function jukeboxArt(): PixelCanvas {
+  const S = N * 2;
+  const c = new PixelCanvas(S, S);
+  const wood = 0xa4562a;
+  const woodDark = 0x7a3c1c;
+  const woodLight = 0xc87a3e;
+  const pink = 0xff5ca8;
+  const pinkDark = 0xc83c84;
+  const yellow = 0xffd84a;
+  const cyan = 0x5ce0ff;
+  const cyanDark = 0x2ca0c8;
+  const glass = 0x2c3654;
+  const glassLight = 0x56689a;
+  const chrome = 0xd4d8e4;
+  const chromeDark = 0x8890a0;
+  const grille = 0x3a2418;
+  const grilleDark = 0x1e120a;
+  const cx = 15.5;
+  const cy = 14;
+  const dist = (x: number, y: number, ox = cx, oy = cy) => Math.hypot(x - ox, y - oy);
+
+  // Gabinete: corpo com topo em arco.
+  c.paint((x, y) => {
+    if (x < 3 || x > 28 || y > 30) return null;
+    if (y < cy && dist(x, y) > 13) return null;
+    return x === 3 || x === 28 ? woodDark : x === 4 || x === 27 ? woodLight : wood;
+  });
+  // Neon do arco (rosa por fora, amarelo por dentro) e janela de vidro com o disco.
+  c.paint((x, y) => {
+    if (y > 16) return null;
+    const d = dist(x, y);
+    if (d > 13) return null;
+    if (d >= 12) return y > cy ? null : pink;
+    if (d >= 10.8) return yellow;
+    if (d >= 10) return pinkDark;
+    const r = dist(x, y, cx, 11);
+    if (r < 1.5) return 0xe04848; // rótulo do disco
+    if (r < 5.2) return r > 2.6 && r < 3.6 ? 0x34343e : 0x18181f;
+    return (x + y) % 7 === 0 ? glassLight : glass;
+  });
+  // Colunas de neon azul nas laterais, com "bolhas".
+  for (let y = 14; y <= 28; y++) {
+    for (const [x, light] of [[5, true], [6, false], [25, false], [26, true]] as const) {
+      c.set(x, y, light ? ((y + x) % 4 === 0 ? 0xffffff : cyan) : cyanDark);
+    }
+  }
+  // Painel de seleção cromado com botões coloridos.
+  c.rect(8, 17, 16, 5, chrome);
+  c.rect(8, 21, 16, 1, chromeDark);
+  c.rect(8, 17, 16, 1, 0xf4f6fa);
+  const buttons = [yellow, pink, cyan, 0x7ce06a];
+  for (let i = 0; i < 6; i++) c.set(10 + i * 2, 19, buttons[i % buttons.length]);
+  c.rect(14, 18, 4, 1, 0x283048); // visor
+  // Alto-falante: moldura cromada e grade.
+  c.rect(8, 23, 16, 7, chromeDark);
+  c.paint((x, y) => (x >= 9 && x <= 22 && y >= 24 && y <= 28 ? (x % 2 === 0 ? grilleDark : grille) : null));
+  // Base.
+  c.rect(3, 30, 26, 1, woodDark);
+  c.outline();
+  c.shadow(16, 31, 14, 1.2);
+  return c;
+}
+
+let jukeboxCache: PixelCanvas | null = null;
+
+/** Um quadrante (0–3: TL, TR, BL, BR) da jukebox. */
+function jukeboxQuadrant(index: number) {
+  return (c: PixelCanvas) => {
+    jukeboxCache ??= jukeboxArt();
+    const ox = (index % 2) * N;
+    const oy = Math.floor(index / 2) * N;
+    for (let y = 0; y < N; y++) {
+      for (let x = 0; x < N; x++) {
+        const color = jukeboxCache.get(ox + x, oy + y);
+        if (color >= 0) c.set(x, y, color, jukeboxCache.alpha[(oy + y) * jukeboxCache.width + ox + x]);
+      }
+    }
+  };
+}
+
+function danceFloor(c: PixelCanvas) {
+  // Quadrados de 8 px em xadrez, com brilho na borda de cima/esquerda.
+  const a = 0x2a2444;
+  const b = 0x3e3466;
+  c.paint((x, y) => {
+    const odd = (Math.floor(x / 8) + Math.floor(y / 8)) % 2 === 1;
+    const base = odd ? b : a;
+    if (x % 8 === 0 || y % 8 === 0) return lighten(base, 0.18);
+    if (x % 8 === 7 || y % 8 === 7) return darken(base, 0.25);
+    return base;
+  });
+}
+
 function collision(c: PixelCanvas) {
   c.paint(() => 0xff0044);
   c.alpha.fill(100);
@@ -268,6 +364,11 @@ const painters: Partial<Record<number, (c: PixelCanvas) => void>> = {
   [Tile.BOOKSHELF]: bookshelf,
   [Tile.RUG]: rug,
   [Tile.COLLISION]: collision,
+  [Tile.JUKEBOX_TL]: jukeboxQuadrant(0),
+  [Tile.JUKEBOX_TR]: jukeboxQuadrant(1),
+  [Tile.JUKEBOX_BL]: jukeboxQuadrant(2),
+  [Tile.JUKEBOX_BR]: jukeboxQuadrant(3),
+  [Tile.DANCE_FLOOR]: danceFloor,
 };
 
 /** Tileset completo numa faixa horizontal: frame = gid - 1. */

@@ -47,10 +47,10 @@ function parseAppearance(raw: string): Appearance {
 }
 
 /** Escolhe a aparência antes de entrar no escritório. O nome vem da conta (login). */
-export function GameRoot({ name, ticket }: { name: string; ticket: string }) {
+export function GameRoot({ name, ticket, isAdmin }: { name: string; ticket: string; isAdmin: boolean }) {
   const [appearance, setAppearance] = useState<Appearance | null>(null);
   if (!appearance) return <JoinForm name={name} onSubmit={setAppearance} />;
-  return <Office name={name} appearance={appearance} ticket={ticket} />;
+  return <Office name={name} appearance={appearance} ticket={ticket} isAdmin={isAdmin} />;
 }
 
 function JoinForm({ name, onSubmit }: { name: string; onSubmit: (appearance: Appearance) => void }) {

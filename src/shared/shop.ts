@@ -6,10 +6,53 @@ import { COSTUME_IDS, isCostumeId, type CostumeId } from "./costumes.ts";
 
 export { COSTUME_IDS, isCostumeId, type CostumeId };
 
-/** A cada quanto tempo online o jogador ganha moedas. */
+/** A cada quanto tempo online o jogador ganha moedas (padrão; o admin pode mudar). */
 export const COIN_INTERVAL_MS = 10_000;
-/** Moedas ganhas a cada intervalo. */
+/** Moedas ganhas a cada intervalo (padrão; o admin pode mudar). */
 export const COINS_PER_INTERVAL = 1;
+
+/** Quanto se ganha por tempo online. Ajustável na página de admin. */
+export interface EarningRate {
+  /** Moedas a cada intervalo (0 = não ganha nada). */
+  coins: number;
+  intervalMs: number;
+}
+
+export const DEFAULT_EARNING: EarningRate = { coins: COINS_PER_INTERVAL, intervalMs: COIN_INTERVAL_MS };
+
+export const EARNING_LIMITS = {
+  coinsMax: 10_000,
+  intervalMinMs: 1_000,
+  intervalMaxMs: 24 * 60 * 60 * 1000,
+} as const;
+
+/** Aceita qualquer valor (banco, formulário) e devolve uma taxa válida. */
+export function sanitizeEarning(raw: unknown): EarningRate {
+  if (!raw || typeof raw !== "object") return { ...DEFAULT_EARNING };
+  const r = raw as Partial<EarningRate>;
+  const coins = Number.isFinite(r.coins) ? Math.min(EARNING_LIMITS.coinsMax, Math.max(0, Math.floor(r.coins!))) : DEFAULT_EARNING.coins;
+  const intervalMs = Number.isFinite(r.intervalMs)
+    ? Math.min(EARNING_LIMITS.intervalMaxMs, Math.max(EARNING_LIMITS.intervalMinMs, Math.round(r.intervalMs!)))
+    : DEFAULT_EARNING.intervalMs;
+  return { coins, intervalMs };
+}
+
+/** "10 segundos", "1 minuto", "1 h 30 min"… */
+export function formatInterval(ms: number): string {
+  const s = Math.round(ms / 1000);
+  if (s < 60) return s === 1 ? "1 segundo" : `${s} segundos`;
+  if (s % 60 === 0 && s < 3600) return s === 60 ? "1 minuto" : `${s / 60} minutos`;
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const rest = s % 60;
+  const parts = [h > 0 ? `${h} h` : "", m > 0 ? `${m} min` : "", rest > 0 ? `${rest} s` : ""].filter(Boolean);
+  return parts.join(" ");
+}
+
+/** "1 a cada 10 segundos" (ou "nada" se o ganho estiver desligado). */
+export function describeEarning(rate: EarningRate): string {
+  return rate.coins === 0 ? "nada" : `${rate.coins} a cada ${formatInterval(rate.intervalMs)}`;
+}
 /** Duração de um aluguel. Alugar de novo um item ativo soma mais esse tempo. */
 export const RENTAL_DURATION_MS = 60 * 60 * 1000;
 /** Tempo máximo acumulado de um aluguel (evita gastar tudo sem querer). */

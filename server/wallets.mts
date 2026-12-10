@@ -122,6 +122,15 @@ export class WalletStore {
     else this.refs.delete(key);
   }
 
+  /** Tira a carteira do cache sem gravá-la (conta excluída) e espera gravações em andamento. */
+  async forget(key: string) {
+    await this.loading.get(key)?.catch(() => {});
+    this.wallets.delete(key);
+    this.dirty.delete(key);
+    this.refs.delete(key);
+    await this.flushing;
+  }
+
   markDirty(wallet: StoredWallet) {
     this.dirty.add(wallet.key);
   }

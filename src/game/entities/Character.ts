@@ -12,6 +12,7 @@ import type { Activity } from "@/shared/activities";
 import type { Bubble } from "@/shared/bubbles";
 import { RIDE_SPEED, type PetKind, type RideKind } from "@/shared/shop";
 import { ActivityEffects } from "./ActivityEffects";
+import { MusicNotes } from "./MusicNotes";
 import { Pet } from "./Pet";
 import { SpeechBubble, type BubbleSide } from "./SpeechBubble";
 
@@ -36,6 +37,8 @@ const FEET_BELOW_CENTER = 14;
 const BODY_OFFSET = { x: 8, y: 20 } as const;
 /** Boca em relação ao centro do sprite (x para o lado em que o balão aparece). */
 const MOUTH = { x: 6, y: -5 } as const;
+/** Dançando, anda mais devagar (e sem veículo). */
+const DANCE_SPEED = 0.7;
 
 /**
  * Personagem genérico com física Arcade, animações e etiqueta de nome.
@@ -61,6 +64,8 @@ export class Character extends Phaser.Physics.Arcade.Sprite {
   private _activity: Activity | null = null;
   private effects: ActivityEffects | null = null;
   private bubble: SpeechBubble | null = null;
+  private _dancing = false;
+  private notes: MusicNotes | null = null;
 
   constructor(scene: Phaser.Scene, options: CharacterOptions) {
     const facing = options.facing ?? "down";
@@ -99,6 +104,20 @@ export class Character extends Phaser.Physics.Arcade.Sprite {
 
   get activity(): Activity | null {
     return this._activity;
+  }
+
+  get dancing(): boolean {
+    return this._dancing;
+  }
+
+  /** Dançando na pista da jukebox: animação de dança (parado ou andando) e notas musicais. */
+  setDancing(dancing: boolean) {
+    if (dancing === this._dancing) return;
+    this._dancing = dancing;
+    this.notes?.destroy();
+    this.notes = dancing ? new MusicNotes(this.scene, { interval: 1100, spread: 8 }) : null;
+    if (dancing) this.setActivity(null);
+    this.playState(this._state, true);
   }
 
   /** Começa (ou, com null, encerra) uma atividade: para e fica de frente fazendo algo. */
@@ -141,6 +160,7 @@ export class Character extends Phaser.Physics.Arcade.Sprite {
 
   /** Velocidade atual (mais rápida de bicicleta/carro). */
   get currentSpeed(): number {
+    if (this._dancing) return this.speed * DANCE_SPEED;
     return this.speed * (this._ride ? RIDE_SPEED[this._ride] : 1);
   }
 
@@ -246,6 +266,7 @@ export class Character extends Phaser.Physics.Arcade.Sprite {
     this.setDepth(10 + this.y / 1000);
     this.nameTag?.setPosition(Math.round(this.x), Math.round(this.y - 17 - this.lift)).setDepth(this.depth + 1);
     this.effects?.update(delta, this.x, this.y - this.lift, this.depth + 2);
+    this.notes?.update(delta, this.x, this.y - 18, this.depth + 2);
     this.updateBubble();
     if (this.rideSprite) this.rideSprite.setDepth(this.depth + 0.0005);
 
@@ -257,7 +278,7 @@ export class Character extends Phaser.Physics.Arcade.Sprite {
   /** Posiciona o veículo nos pés, sobe o desenho do personagem e gira as rodas. */
   private updateRide() {
     const sprite = this.rideSprite;
-    const riding = Boolean(sprite && this._ride && !this._seat);
+    const riding = Boolean(sprite && this._ride && !this._seat && !this._dancing);
     const lift = riding ? (rideSpec(this._ride!).lift ?? 0) * 2 : 0;
     if (lift !== this.lift) {
       // Sobe só o desenho: a origem muda junto com o offset da hitbox, que fica no lugar.
@@ -283,6 +304,8 @@ export class Character extends Phaser.Physics.Arcade.Sprite {
     this.nameTag = null;
     this.effects?.destroy();
     this.effects = null;
+    this.notes?.destroy();
+    this.notes = null;
     this.bubble?.destroy();
     this.bubble = null;
     this.rideSprite?.destroy();
@@ -300,8 +323,11 @@ export class Character extends Phaser.Physics.Arcade.Sprite {
 
   private playState(state: AnimState, force = false) {
     this._state = state;
+    let shown: AnimState = state;
+    // Dançando: a mesma dança parado ou andando pela pista.
+    if (this._dancing && (state === "idle" || state === "walk")) shown = "dance";
     // No veículo o personagem não mexe as pernas: quem anda são as rodas.
-    let shown: AnimState = state === "walk" && this._ride ? "idle" : state;
+    else if (state === "walk" && this._ride) shown = "idle";
     if (this._activity && shown === "idle") shown = ACTIVITY_STATE[this._activity];
     this.play(animKey(this.skinKey, shown, this._facing), !force);
   }

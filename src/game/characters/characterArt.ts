@@ -6,7 +6,7 @@
  *
  * Layout do sheet: linhas = direções (down, left, right, up);
  * colunas = 0 idle · 1 idle (respiração) · 2 idle (piscada) · 3–6 caminhada · 7 sentado
- *          · 8–9 comendo · 10–11 fumando · 12–13 dormindo (só de frente)
+ *          · 8–9 comendo · 10–11 fumando · 12–13 dormindo (só de frente) · 14–17 dançando
  */
 import {
   HAIR_COLORS,
@@ -35,9 +35,11 @@ export interface Pose {
   /** Atividade (só vista frontal) e a fase dela: 0 = parado, 1 = ação (mordida, tragada, cochilo). */
   activity: "eat" | "smoke" | "sleep" | null;
   phase: 0 | 1;
+  /** Dança: braço erguido (lado da tela), os dois ou nenhum. */
+  arms: "left" | "right" | "both" | null;
 }
 
-const NEUTRAL: Pose = { step: 0, swing: 0, eyesClosed: false, sitting: false, activity: null, phase: 0 };
+const NEUTRAL: Pose = { step: 0, swing: 0, eyesClosed: false, sitting: false, activity: null, phase: 0, arms: null };
 
 /** Poses por coluna do sheet. */
 export const POSES: readonly Pose[] = [
@@ -56,6 +58,11 @@ export const POSES: readonly Pose[] = [
   { ...NEUTRAL, activity: "smoke", phase: 1 },
   { ...NEUTRAL, activity: "sleep", phase: 0, eyesClosed: true },
   { ...NEUTRAL, activity: "sleep", phase: 1, eyesClosed: true },
+  // Dança: braço esquerdo → passo → braço direito → os dois para cima.
+  { ...NEUTRAL, arms: "left", step: -1 },
+  { ...NEUTRAL, swing: 1 },
+  { ...NEUTRAL, arms: "right", step: 1 },
+  { ...NEUTRAL, arms: "both", eyesClosed: true },
 ];
 
 // --- cores -----------------------------------------------------------------
@@ -441,10 +448,21 @@ function drawFrontBack(cv: PixelCanvas, a: Appearance, col: Colors, pose: Pose, 
       cv.set(x, y + i, i < sleeve && i < 2 ? sleeveColor : hand);
     }
   };
-  arm(x0 - 1, pose.swing === 1 ? -1 : 0);
-  arm(x1 + 1, pose.swing === -1 ? -1 : 0);
+  const raiseLeft = pose.arms === "left" || pose.arms === "both";
+  const raiseRight = pose.arms === "right" || pose.arms === "both";
+  if (!raiseLeft) arm(x0 - 1, pose.swing === 1 ? -1 : 0);
+  if (!raiseRight) arm(x1 + 1, pose.swing === -1 ? -1 : 0);
 
   drawHead(cv, a, col, art, ctx);
+  // Braço erguido (dança): ombro → cotovelo para fora → mão no alto. Por cima da cabeça.
+  const raised = (shoulder: number, side: -1 | 1) => {
+    cv.set(shoulder, t, sleeve > 0 ? sleeveColor : hand);
+    cv.set(shoulder + side, t - 1, sleeve > 1 ? sleeveColor : hand);
+    cv.set(shoulder + 2 * side, t - 2, hand);
+    cv.set(shoulder + 2 * side, t - 3, hand).set(shoulder + 2 * side - side, t - 3, hand);
+  };
+  if (raiseLeft) raised(x0 - 1, -1);
+  if (raiseRight) raised(x1 + 1, 1);
   if (!back) drawActivityProps(cv, pose, sleeveColor, hand, x1 + 1, t);
   art?.over?.(cv, ctx);
 }
@@ -542,6 +560,13 @@ function drawSide(cv: PixelCanvas, a: Appearance, col: Colors, pose: Pose, art: 
   // braço da frente
   const ax = 7 + (pose.sitting ? 1 : pose.swing);
   const { sleeve, sleeveColor, hand } = armColors(a, col, art);
+  if (pose.arms === "left" || pose.arms === "both") {
+    // Dança: braço apontando para a frente e para cima (passa à frente do rosto).
+    const points: Array<[number, number]> = [[ax, t], [ax + 1, t], [ax + 2, t - 1], [ax + 3, t - 1], [ax + 4, t - 2], [ax + 5, t - 3], [ax + 6, t - 3]];
+    points.forEach(([x, y], i) => cv.set(x, y, i < Math.max(sleeve, 1) * 2 ? sleeveColor : hand));
+    art?.over?.(cv, ctx);
+    return;
+  }
   for (let i = 0; i < 3; i++) {
     const color = i < sleeve ? sleeveColor : hand;
     cv.set(ax, t + i, color).set(ax + 1, t + i, i < sleeve ? sleeveColor : i === 2 ? hand : darken(hand, 0.15));

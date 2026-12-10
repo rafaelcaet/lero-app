@@ -11,8 +11,16 @@ import { randomUUID } from "node:crypto";
 import { MongoClient, type AnyBulkWriteOperation } from "mongodb";
 import type { Appearance } from "../../src/shared/appearance.ts";
 import type { ChatMessage } from "../../src/shared/protocol.ts";
-import type { PetKind, Rental, ShopItemId, Wallet } from "../../src/shared/shop.ts";
-import { collections, ensureSchema, type Collections, type WalletDoc } from "./schema.mts";
+import { sanitizeEarning, type EarningRate, type PetKind, type Rental, type ShopItemId, type Wallet } from "../../src/shared/shop.ts";
+import { memoryData } from "./memory.mts";
+import {
+  accountAccepts,
+  collections,
+  ensureSchema,
+  type AdminActionDoc,
+  type Collections,
+  type WalletDoc,
+} from "./schema.mts";
 
 export interface PlayerProfile {
   name: string;
@@ -21,7 +29,8 @@ export interface PlayerProfile {
 
 export interface Purchase {
   playerKey: string;
-  item: ShopItemId;
+  /** Item da loja ou "jukebox" (1 hora de jukebox). */
+  item: ShopItemId | "jukebox";
   pet: PetKind | null;
   price: number;
   kind: "new" | "extend" | "buy";
@@ -65,8 +74,26 @@ export interface Store {
   /** Últimas mensagens da mesa, da mais antiga para a mais nova. */
   recentChat(tableId: string, limit: number): Promise<StoredChatMessage[]>;
   saveDirectMessage(message: StoredDirectMessage): Promise<void>;
+  /** Ganho por tempo definido pelo admin (ou o padrão). */
+  loadEarning(): Promise<EarningRate>;
+  /** Pega a ação de admin pendente mais antiga e a marca como "processing" (null = nenhuma). */
+  claimAdminAction(): Promise<AdminActionDoc | null>;
+  finishAdminAction(id: string, result: AdminActionResult): Promise<void>;
+  /** Ações que ficaram "processing" num desligamento abrupto viram falha (não são reaplicadas). */
+  failInterruptedAdminActions(): Promise<void>;
+  /** Apaga carteira e perfil de um jogador (conta excluída pelo admin). */
+  deletePlayerData(playerKey: string): Promise<void>;
+  /** A conta ainda existe, não está bloqueada e aceita um ingresso emitido em `issuedAt`? */
+  accountAllowsJoin(userId: string, issuedAt: number): Promise<boolean>;
   close(): Promise<void>;
 }
+
+export type AdminActionResult = { ok: true; coinsAfter?: number } | { ok: false; error: string };
+
+const actionUpdate = (result: AdminActionResult, now: Date) =>
+  result.ok
+    ? { status: "done" as const, doneAt: now, error: null, ...(result.coinsAfter !== undefined ? { coinsAfter: result.coinsAfter } : {}) }
+    : { status: "failed" as const, doneAt: now, error: result.error };
 
 // --- MongoDB ---------------------------------------------------------------
 
@@ -223,6 +250,39 @@ export class MongoStore implements Store {
     });
   }
 
+  async loadEarning(): Promise<EarningRate> {
+    const doc = await this.c.settings.findOne({ _id: "earning" });
+    return sanitizeEarning(doc);
+  }
+
+  async claimAdminAction(): Promise<AdminActionDoc | null> {
+    return this.c.adminActions.findOneAndUpdate(
+      { status: "pending" },
+      { $set: { status: "processing" } },
+      { sort: { createdAt: 1 }, returnDocument: "after" },
+    );
+  }
+
+  async finishAdminAction(id: string, result: AdminActionResult): Promise<void> {
+    await this.c.adminActions.updateOne({ _id: id }, { $set: actionUpdate(result, new Date()) });
+  }
+
+  async failInterruptedAdminActions(): Promise<void> {
+    await this.c.adminActions.updateMany(
+      { status: "processing" },
+      { $set: { status: "failed", doneAt: new Date(), error: "Interrompida (o servidor do jogo reiniciou). Faça de novo se precisar." } },
+    );
+  }
+
+  async deletePlayerData(playerKey: string): Promise<void> {
+    await Promise.all([this.c.wallets.deleteOne({ _id: playerKey }), this.c.players.deleteOne({ _id: playerKey })]);
+  }
+
+  async accountAllowsJoin(userId: string, issuedAt: number): Promise<boolean> {
+    const user = await this.c.users.findOne({ _id: userId }, { projection: { disabled: 1, sessionsValidAfter: 1 } });
+    return user !== null && accountAccepts(user, issuedAt);
+  }
+
   async close(): Promise<void> {
     await this.client.close();
   }
@@ -230,10 +290,13 @@ export class MongoStore implements Store {
 
 // --- memória -----------------------------------------------------------------
 
-/** Sem banco: guarda carteiras e o chat recente só enquanto o processo roda. */
+/**
+ * Sem banco: guarda carteiras, ações de admin e o chat recente só enquanto o processo
+ * roda. Carteiras, contas e ações ficam em memoryData() para o site (admin) enxergar.
+ */
 export class MemoryStore implements Store {
   readonly kind = "memory";
-  private readonly wallets = new Map<string, Wallet>();
+  private readonly wallets = memoryData().wallets;
   private readonly chat = new Map<string, StoredChatMessage[]>();
 
   async loadWallet(playerKey: string): Promise<Wallet | null> {
@@ -249,7 +312,16 @@ export class MemoryStore implements Store {
     return randomUUID();
   }
 
-  async playerLeft(): Promise<void> {}
+  async playerLeft(
+    playerKey: string,
+    _sessionId: string,
+    _position: { x: number; y: number },
+    connectedAt: number,
+    at: number,
+  ): Promise<void> {
+    const onlineMs = memoryData().onlineMs;
+    onlineMs.set(playerKey, (onlineMs.get(playerKey) ?? 0) + Math.max(0, at - connectedAt));
+  }
 
   async recordPurchase(): Promise<void> {}
 
@@ -264,6 +336,37 @@ export class MemoryStore implements Store {
   }
 
   async saveDirectMessage(): Promise<void> {}
+
+  async loadEarning(): Promise<EarningRate> {
+    return sanitizeEarning(memoryData().earning);
+  }
+
+  async claimAdminAction(): Promise<AdminActionDoc | null> {
+    const action = memoryData()
+      .adminActions.filter((a) => a.status === "pending")
+      .sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime())[0];
+    if (!action) return null;
+    action.status = "processing";
+    return { ...action };
+  }
+
+  async finishAdminAction(id: string, result: AdminActionResult): Promise<void> {
+    const action = memoryData().adminActions.find((a) => a._id === id);
+    if (action) Object.assign(action, actionUpdate(result, new Date()));
+  }
+
+  async failInterruptedAdminActions(): Promise<void> {}
+
+  async deletePlayerData(playerKey: string): Promise<void> {
+    memoryData().wallets.delete(playerKey);
+    memoryData().onlineMs.delete(playerKey);
+  }
+
+  async accountAllowsJoin(userId: string, issuedAt: number): Promise<boolean> {
+    // Sem banco, o site pode estar em outro processo (realtime-only): conta desconhecida passa.
+    const user = memoryData().users.get(userId);
+    return !user || accountAccepts(user, issuedAt);
+  }
 
   async close(): Promise<void> {}
 }

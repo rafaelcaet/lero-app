@@ -14,9 +14,16 @@ export const Tile = {
   BOOKSHELF: 8,
   RUG: 9,
   COLLISION: 10,
+  /** Jukebox (2 × 2): cantos superior esquerdo/direito e inferior esquerdo/direito. */
+  JUKEBOX_TL: 11,
+  JUKEBOX_TR: 12,
+  JUKEBOX_BL: 13,
+  JUKEBOX_BR: 14,
+  /** Pista de dança da jukebox. */
+  DANCE_FLOOR: 15,
 } as const;
 
 export type TileId = (typeof Tile)[keyof typeof Tile];
 
 /** Quantidade de frames do tileset gerado. */
-export const TILESET_TILE_COUNT = 10;
+export const TILESET_TILE_COUNT = 15;

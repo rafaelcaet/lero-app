@@ -37,6 +37,7 @@ export async function login(_prev: AuthFormState, form: FormData): Promise<AuthF
   if (!user || !(await verifyPassword(password, user.passwordHash))) {
     return { error: "E-mail ou senha incorretos.", values };
   }
+  if (user.disabled) return { error: "Esta conta foi bloqueada. Fale com um administrador.", values };
 
   await touchLogin(user.id);
   await startSession(user);

@@ -27,6 +27,7 @@ export class RemotePlayer extends Character {
     if (!state.seatId) {
       this.setPose(state.facing, state.anim);
       this.setActivity(state.activity);
+      this.setDancing(state.dancing ?? false);
     }
     this.setGear(state.ride, state.pet);
   }

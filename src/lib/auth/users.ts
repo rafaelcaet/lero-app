@@ -4,8 +4,12 @@
  * Só roda no servidor (Server Actions e Server Components).
  */
 import { randomUUID } from "node:crypto";
-import { MongoClient, MongoServerError, type Collection } from "mongodb";
-import { COLLECTION_NAMES, USER_INDEXES, type UserDoc } from "../../../server/db/schema.mts";
+import { MongoServerError } from "mongodb";
+import { memoryData } from "../../../server/db/memory.mts";
+import type { UserDoc, UserRole } from "../../../server/db/schema.mts";
+import { database } from "../db";
+
+export type { UserRole };
 
 export interface User {
   id: string;
@@ -13,6 +17,12 @@ export interface User {
   name: string;
   playerKey: string;
   passwordHash: string;
+  /** Papel gravado na conta (veja `effectiveRole`, que também considera ADMIN_EMAILS). */
+  role: UserRole;
+  disabled: boolean;
+  sessionsValidAfter: Date | null;
+  createdAt: Date;
+  lastLoginAt: Date | null;
 }
 
 export class EmailTakenError extends Error {
@@ -23,69 +33,117 @@ export class EmailTakenError extends Error {
 
 const KEY_PATTERN = /^[A-Za-z0-9-]{16,64}$/;
 
-const toUser = (doc: UserDoc): User => ({
+export const DEFAULT_ADMIN_EMAIL = "leroapp@admin.com";
+// Somente o hash da senha inicial; a senha nunca é enviada ao cliente.
+const DEFAULT_ADMIN_PASSWORD_HASH = "scrypt$16384$8$1$XBmFrg_lIOKFOkM8BmQjiQ$JnZUNPmmhSKP8h4V0FGZGzfUJ3GkqoeNUMa5fO2qcKwjWvEOS1XYyc7QT459-OgeZr-mu2VSv1pybNjtKC_EMA";
+
+/** Reserva a conta antes de qualquer login/cadastro, inclusive sem MongoDB. */
+async function ensureDefaultAdmin(): Promise<void> {
+  const doc: UserDoc = {
+    _id: randomUUID(),
+    email: DEFAULT_ADMIN_EMAIL,
+    name: "Admin Lero",
+    playerKey: randomUUID(),
+    passwordHash: DEFAULT_ADMIN_PASSWORD_HASH,
+    role: "admin",
+    disabled: false,
+    createdAt: new Date(),
+    lastLoginAt: null,
+  };
+  const db = database();
+  if (!db) {
+    const users = memoryData().users;
+    if (![...users.values()].some((user) => user.email === DEFAULT_ADMIN_EMAIL)) users.set(doc._id, doc);
+    return;
+  }
+  try {
+    await (await db).users.updateOne({ email: DEFAULT_ADMIN_EMAIL }, { $setOnInsert: doc }, { upsert: true });
+  } catch (err) {
+    // Outro processo pode ter criado a mesma conta durante o upsert.
+    if (!(err instanceof MongoServerError) || err.code !== 11000 || !err.keyPattern?.email) throw err;
+  }
+}
+
+export const toUser = (doc: UserDoc): User => ({
   id: doc._id,
   email: doc.email,
   name: doc.name,
   playerKey: doc.playerKey,
   passwordHash: doc.passwordHash,
+  role: doc.role === "admin" ? "admin" : "user",
+  disabled: doc.disabled === true,
+  sessionsValidAfter: doc.sessionsValidAfter ?? null,
+  createdAt: doc.createdAt,
+  lastLoginAt: doc.lastLoginAt ?? null,
 });
-
-// Conexão reaproveitada entre requisições (e entre recargas do dev server).
-const globalForUsers = globalThis as typeof globalThis & {
-  __leroUsers?: Promise<Collection<UserDoc>>;
-  __leroMemoryUsers?: Map<string, UserDoc>;
-};
-
-function mongoUri(): string | undefined {
-  return process.env.MONGODB_URI?.trim() || undefined;
-}
-
-async function connect(uri: string): Promise<Collection<UserDoc>> {
-  const client = new MongoClient(uri, { serverSelectionTimeoutMS: 10_000, appName: "lero-web" });
-  await client.connect();
-  const users = client.db(process.env.MONGODB_DB?.trim() || "lero").collection<UserDoc>(COLLECTION_NAMES.users);
-  await users.createIndexes(USER_INDEXES);
-  return users;
-}
-
-function usersCollection(uri: string): Promise<Collection<UserDoc>> {
-  globalForUsers.__leroUsers ??= connect(uri).catch((err) => {
-    globalForUsers.__leroUsers = undefined; // tenta de novo na próxima requisição
-    throw err;
-  });
-  return globalForUsers.__leroUsers;
-}
-
-function memoryUsers(): Map<string, UserDoc> {
-  if (!globalForUsers.__leroMemoryUsers) {
-    console.warn("[auth] MONGODB_URI não definida: contas só em memória (somem ao reiniciar).");
-    globalForUsers.__leroMemoryUsers = new Map();
-  }
-  return globalForUsers.__leroMemoryUsers;
-}
 
 export const normalizeEmail = (email: string) => email.trim().toLowerCase();
 
+/** E-mails em ADMIN_EMAILS (separados por vírgula) são sempre admin: é assim que se cria o primeiro. */
+export function envAdminEmails(): Set<string> {
+  return new Set(
+    (process.env.ADMIN_EMAILS ?? "")
+      .split(",")
+      .map(normalizeEmail)
+      .filter(Boolean),
+  );
+}
+
+export const isDefaultAdmin = (user: Pick<User, "email">) => normalizeEmail(user.email) === DEFAULT_ADMIN_EMAIL;
+export const isEnvAdmin = (user: Pick<User, "email">) => isDefaultAdmin(user) || envAdminEmails().has(user.email);
+
+export function effectiveRole(user: Pick<User, "email" | "role">): UserRole {
+  return user.role === "admin" || isEnvAdmin(user) ? "admin" : "user";
+}
+
 export async function findUserByEmail(email: string): Promise<User | null> {
+  await ensureDefaultAdmin();
   const normalized = normalizeEmail(email);
-  const uri = mongoUri();
-  if (!uri) {
-    const doc = [...memoryUsers().values()].find((u) => u.email === normalized);
+  const db = database();
+  if (!db) {
+    const doc = [...memoryData().users.values()].find((u) => u.email === normalized);
     return doc ? toUser(doc) : null;
   }
-  const doc = await (await usersCollection(uri)).findOne({ email: normalized });
+  const doc = await (await db).users.findOne({ email: normalized });
+  return doc ? toUser(doc) : null;
+}
+
+export async function findUserById(id: string): Promise<User | null> {
+  await ensureDefaultAdmin();
+  const db = database();
+  const doc = db ? await (await db).users.findOne({ _id: id }) : memoryData().users.get(id);
   return doc ? toUser(doc) : null;
 }
 
 export async function touchLogin(userId: string): Promise<void> {
-  const uri = mongoUri();
-  if (!uri) {
-    const doc = memoryUsers().get(userId);
-    if (doc) doc.lastLoginAt = new Date();
-    return;
+  await updateUser(userId, { lastLoginAt: new Date() });
+}
+
+/** Altera campos da conta. Devolve false se ela não existe. */
+export async function updateUser(
+  userId: string,
+  patch: Partial<Pick<UserDoc, "name" | "passwordHash" | "role" | "disabled" | "sessionsValidAfter" | "lastLoginAt">>,
+): Promise<boolean> {
+  const user = await findUserById(userId);
+  if (user && isDefaultAdmin(user) && (patch.role === "user" || patch.disabled === true)) return false;
+  const db = database();
+  if (!db) {
+    const doc = memoryData().users.get(userId);
+    if (doc) Object.assign(doc, patch);
+    return Boolean(doc);
   }
-  await (await usersCollection(uri)).updateOne({ _id: userId }, { $set: { lastLoginAt: new Date() } });
+  const result = await (await db).users.updateOne({ _id: userId }, { $set: patch });
+  return result.matchedCount > 0;
+}
+
+/** Apaga só a conta (carteira e perfil são apagados pelo servidor do jogo). */
+export async function deleteUserAccount(userId: string): Promise<boolean> {
+  const user = await findUserById(userId);
+  if (user && isDefaultAdmin(user)) return false;
+  const db = database();
+  if (!db) return memoryData().users.delete(userId);
+  const result = await (await db).users.deleteOne({ _id: userId });
+  return result.deletedCount > 0;
 }
 
 /**
@@ -98,6 +156,7 @@ export async function createUser(input: {
   passwordHash: string;
   legacyKey?: string | null;
 }): Promise<User> {
+  await ensureDefaultAdmin();
   const now = new Date();
   const base = {
     _id: randomUUID(),
@@ -109,9 +168,9 @@ export async function createUser(input: {
   };
   const legacy = input.legacyKey && KEY_PATTERN.test(input.legacyKey) ? input.legacyKey : null;
 
-  const uri = mongoUri();
-  if (!uri) {
-    const users = memoryUsers();
+  const db = database();
+  if (!db) {
+    const users = memoryData().users;
     const all = [...users.values()];
     if (all.some((u) => u.email === base.email)) throw new EmailTakenError();
     const playerKey = legacy && !all.some((u) => u.playerKey === legacy) ? legacy : randomUUID();
@@ -120,7 +179,7 @@ export async function createUser(input: {
     return toUser(doc);
   }
 
-  const users = await usersCollection(uri);
+  const users = (await db).users;
   for (const playerKey of legacy ? [legacy, randomUUID()] : [randomUUID()]) {
     const doc: UserDoc = { ...base, playerKey };
     try {

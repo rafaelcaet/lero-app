@@ -5,7 +5,7 @@
  * Layout do sheet (frames de 32 × 32):
  *   linhas  = direções (down, left, right, up)
  *   colunas = 0 idle · 1 idle (respiração) · 2 idle (piscada) · 3–6 caminhada · 7 sentado
- *             · 8–9 comendo · 10–11 fumando · 12–13 dormindo
+ *             · 8–9 comendo · 10–11 fumando · 12–13 dormindo · 14–17 dançando
  *
  * Um spritesheet PNG externo com o mesmo layout pode substituir o gerado
  * sem mudar nenhuma outra parte do código.
@@ -20,13 +20,15 @@ import type { CostumeId } from "@/shared/costumes";
 const T = TILE_SIZE;
 
 export { DIRECTIONS, type Direction };
-export type AnimState = "idle" | "walk" | "sit" | "eat" | "smoke" | "sleep";
+export type AnimState = "idle" | "walk" | "sit" | "eat" | "smoke" | "sleep" | "dance";
 
 const IDLE = { base: 0, breath: 1, blink: 2 } as const;
 const WALK_START = 3;
 const WALK_FRAME_COUNT = 4;
 const SIT = WALK_START + WALK_FRAME_COUNT;
 const ACTIVITY_START = SIT + 1;
+const DANCE_START = ACTIVITY_START + 6;
+const DANCE_FRAME_COUNT = 4;
 export const FRAMES_PER_DIRECTION = POSES.length;
 
 /** Chave da textura de uma aparência + fantasia (a mesma combinação reaproveita o sheet). */
@@ -104,6 +106,16 @@ export function createCharacterAnimations(scene: Phaser.Scene, textureKey: strin
         key,
         repeat: -1,
         frames: [0, 1].map((i) => frame(dir, ACTIVITY_START + first + i, hold[i])),
+      });
+    }
+
+    const dance = animKey(textureKey, "dance", dir);
+    if (!scene.anims.exists(dance)) {
+      scene.anims.create({
+        key: dance,
+        frameRate: 5,
+        repeat: -1,
+        frames: Array.from({ length: DANCE_FRAME_COUNT }, (_, i) => frame(dir, DANCE_START + i)),
       });
     }
 

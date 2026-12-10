@@ -5,7 +5,8 @@
 import type { Activity } from "./activities.ts";
 import type { Appearance } from "./appearance.ts";
 import type { Bubble } from "./bubbles.ts";
-import type { CostumeId, PetKind, RideKind, ShopItemId, Wallet } from "./shop.ts";
+import type { JukeboxRejectReason, JukeboxState, JukeboxVideo } from "./jukebox.ts";
+import type { CostumeId, EarningRate, PetKind, RideKind, ShopItemId, Wallet } from "./shop.ts";
 
 /** Caminho do WebSocket do jogo (mesma origem do site). */
 export const WS_PATH = "/ws";
@@ -47,6 +48,8 @@ export interface PlayerState {
   costume: CostumeId | null;
   /** Atividade em andamento (comendo, fumando, dormindo). Cancelada ao andar ou sentar. */
   activity: Activity | null;
+  /** Dançando na pista da jukebox (ouve a música e só anda dentro da pista). */
+  dancing: boolean;
 }
 
 export interface ChatMessage {
@@ -102,7 +105,22 @@ export type ClientMessage =
   /** Começa uma atividade (ou null para parar). */
   | { type: "activity"; activity: Activity | null }
   /** Balão de fala (texto curto ou emote) ao lado do personagem. */
-  | { type: "bubble"; bubble: Bubble };
+  | { type: "bubble"; bubble: Bubble }
+  /** Busca músicas no YouTube (o servidor responde com "jukebox-results" e o mesmo requestId). */
+  | { type: "jukebox-search"; query: string; requestId: number }
+  /**
+   * Toca uma música. Sem sessão ativa, paga JUKEBOX_PRICE e vira o dono por 1 hora
+   * (precisa estar perto da jukebox). "now" troca a música atual; "queue" põe na fila.
+   */
+  | { type: "jukebox-play"; video: JukeboxVideo; mode: "now" | "queue" }
+  /** Controles do dono. */
+  | { type: "jukebox-control"; action: "pause" | "resume" | "skip" | "end" }
+  | { type: "jukebox-seek"; positionMs: number }
+  | { type: "jukebox-remove"; index: number }
+  /** O player do cliente avisou que a música acabou ou não pode tocar (vídeo bloqueado). */
+  | { type: "jukebox-report"; videoId: string; event: "ended" | "error" }
+  /** Começa/para de dançar na pista. */
+  | { type: "dance"; on: boolean };
 
 export type SitRejectReason = "occupied" | "too-far" | "unknown-seat";
 
@@ -124,11 +142,16 @@ export type ServerMessage =
   /** Enviada ao destinatário e devolvida ao remetente (confirma o envio). */
   | { type: "dm"; message: DirectMessage }
   | { type: "signal"; from: string; data: SignalData }
-  /** Carteira do próprio jogador. `serverNow` permite corrigir a diferença de relógio. */
-  | { type: "wallet"; wallet: Wallet; serverNow: number }
+  /** Carteira do próprio jogador. `serverNow` permite corrigir a diferença de relógio; `earning` é o ganho por tempo atual. */
+  | { type: "wallet"; wallet: Wallet; serverNow: number; earning?: EarningRate }
   | { type: "rent-rejected"; item: ShopItemId; reason: RentRejectReason }
   | { type: "buy-rejected"; item: ShopItemId; reason: BuyRejectReason }
   | { type: "player-activity"; id: string; activity: Activity | null }
   /** Balão de fala de um jogador (enviado a todos, inclusive a quem falou). */
   | { type: "player-bubble"; id: string; bubble: Bubble }
-  | { type: "player-gear"; id: string; ride: RideKind | null; pet: PetKind | null; costume: CostumeId | null };
+  | { type: "player-gear"; id: string; ride: RideKind | null; pet: PetKind | null; costume: CostumeId | null }
+  | { type: "player-dance"; id: string; dancing: boolean }
+  /** Estado da jukebox (null = desligada). Enviado ao entrar e a cada mudança. */
+  | { type: "jukebox"; jukebox: JukeboxState | null; serverNow: number }
+  | { type: "jukebox-results"; requestId: number; results: JukeboxVideo[]; error?: string }
+  | { type: "jukebox-rejected"; reason: JukeboxRejectReason };

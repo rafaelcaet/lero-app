@@ -12,8 +12,9 @@ import {
   type ServerMessage,
 } from "@/shared/protocol";
 import type { Activity } from "@/shared/activities";
+import type { JukeboxRejectReason, JukeboxState, JukeboxVideo } from "@/shared/jukebox";
 import { sanitizeBubbleText, type Emote } from "@/shared/bubbles";
-import type { CostumeId, PetKind, RideKind, ShopItemId, Wallet } from "@/shared/shop";
+import { DEFAULT_EARNING, sanitizeEarning, type CostumeId, type EarningRate, type PetKind, type RideKind, type ShopItemId, type Wallet } from "@/shared/shop";
 import { Emitter } from "./Emitter";
 import { NetworkClient, type ConnectionStatus } from "./NetworkClient";
 import { INITIAL_CALL_STATE, TableCall, type CallState, type DeviceKind } from "./TableCall";
@@ -43,10 +44,26 @@ export interface SessionState {
   wallet: Wallet | null;
   /** Relógio do servidor − relógio local (ms), para os contadores de aluguel. */
   serverClockOffset: number;
+  /** Quanto se ganha por tempo online (o admin pode mudar). */
+  earning: EarningRate;
   /** Último aluguel recusado (para a loja mostrar o motivo). */
   rentRejection: { item: ShopItemId; reason: RentRejectReason; at: number } | null;
   /** Última compra recusada. */
   buyRejection: { item: ShopItemId; reason: BuyRejectReason; at: number } | null;
+  /** Jukebox (null = desligada, ninguém pagou). */
+  jukebox: JukeboxState | null;
+  /** Último pedido recusado pela jukebox (para mostrar o motivo). */
+  jukeboxRejection: { reason: JukeboxRejectReason; at: number } | null;
+  /** Busca de músicas em andamento ou a última concluída. */
+  jukeboxSearch: JukeboxSearch | null;
+}
+
+export interface JukeboxSearch {
+  requestId: number;
+  query: string;
+  loading: boolean;
+  results: readonly JukeboxVideo[];
+  error: string | null;
 }
 
 /**
@@ -62,6 +79,7 @@ function withAppearance(player: PlayerState, fallback: Appearance): PlayerState 
     pet: player.pet ?? null,
     costume: player.costume ?? null,
     activity: player.activity ?? null,
+    dancing: player.dancing ?? false,
   };
 }
 
@@ -74,6 +92,8 @@ type SessionEvents = {
   /** Mensagem do servidor, emitida depois que o estado foi atualizado. */
   message: ServerMessage;
   status: ConnectionStatus;
+  /** O jogo pediu para abrir a janela da jukebox (o jogador interagiu com ela). */
+  "open-jukebox": null;
 };
 
 const INITIAL_STATE: SessionState = {
@@ -86,8 +106,12 @@ const INITIAL_STATE: SessionState = {
   dms: {},
   wallet: null,
   serverClockOffset: 0,
+  earning: DEFAULT_EARNING,
   rentRejection: null,
   buyRejection: null,
+  jukebox: null,
+  jukeboxRejection: null,
+  jukeboxSearch: null,
 };
 
 const MAX_DM_HISTORY = 300;
@@ -128,6 +152,7 @@ export class Session {
   private lastPosition: { x: number; y: number } | null = null;
   private iceServers: RTCIceServer[] = [];
   private joined = false;
+  private searchRequestId = 0;
 
   /** Ingresso do login (veja src/lib/auth/token.ts). */
   private readonly ticket: string;
@@ -248,6 +273,51 @@ export class Session {
     this.net.send({ type: "bubble", bubble: { kind: "emote", emote } });
   }
 
+  // --- jukebox -------------------------------------------------------------
+
+  /** Abre a janela da jukebox (chamado pelo jogo quando o jogador interage com ela). */
+  openJukebox() {
+    this.events.emit("open-jukebox", null);
+  }
+
+  /** Busca músicas no YouTube (pelo servidor). O resultado chega em `jukeboxSearch`. */
+  searchJukebox(query: string) {
+    const trimmed = query.trim();
+    if (!trimmed) return;
+    const requestId = ++this.searchRequestId;
+    this.setState({ jukeboxSearch: { requestId, query: trimmed, loading: true, results: [], error: null } });
+    this.net.send({ type: "jukebox-search", query: trimmed, requestId });
+  }
+
+  /** Toca agora ou põe na fila. Sem sessão ativa, paga a jukebox e vira o dono por 1 hora. */
+  playJukebox(video: JukeboxVideo, mode: "now" | "queue") {
+    this.setState({ jukeboxRejection: null });
+    this.net.send({ type: "jukebox-play", video, mode });
+  }
+
+  /** Controles do dono: pausar, continuar, pular e encerrar a sessão. */
+  jukeboxControl(action: "pause" | "resume" | "skip" | "end") {
+    this.net.send({ type: "jukebox-control", action });
+  }
+
+  seekJukebox(positionMs: number) {
+    this.net.send({ type: "jukebox-seek", positionMs: Math.max(0, Math.round(positionMs)) });
+  }
+
+  removeFromJukeboxQueue(index: number) {
+    this.net.send({ type: "jukebox-remove", index });
+  }
+
+  /** O player avisou que a música acabou ou não pode tocar aqui. */
+  reportJukebox(videoId: string, event: "ended" | "error") {
+    this.net.send({ type: "jukebox-report", videoId, event });
+  }
+
+  /** Começa/para de dançar (só na pista, com a jukebox ligada). */
+  setDancing(on: boolean) {
+    this.net.send({ type: "dance", on });
+  }
+
   /** Faz o personagem local caminhar até outro jogador e acompanhá-lo. */
   follow(playerId: string) {
     if (playerId === this.state.selfId || !this.state.players[playerId]) return;
@@ -333,7 +403,16 @@ export class Session {
     if (status !== "open") {
       // Perdeu a conexão: o servidor já liberou a cadeira; zera o estado remoto.
       this.joined = false;
-      this.setState({ status, selfId: null, players: {}, chat: [], followTargetId: null });
+      const search = this.state.jukeboxSearch;
+      this.setState({
+        status,
+        selfId: null,
+        players: {},
+        chat: [],
+        followTargetId: null,
+        jukebox: null,
+        jukeboxSearch: search?.loading ? { ...search, loading: false, error: "Sem conexão com o servidor." } : search,
+      });
       this.call?.sync(false, []);
     } else {
       this.setState({ status });
@@ -415,6 +494,7 @@ export class Session {
         this.setState({
           wallet: { ...msg.wallet, owned: msg.wallet.owned ?? [], costume: msg.wallet.costume ?? null },
           serverClockOffset: msg.serverNow - Date.now(),
+          ...(msg.earning ? { earning: sanitizeEarning(msg.earning) } : {}),
         });
         break;
       case "rent-rejected":
@@ -422,6 +502,22 @@ export class Session {
         break;
       case "buy-rejected":
         this.setState({ buyRejection: { item: msg.item, reason: msg.reason, at: Date.now() } });
+        break;
+      case "player-dance":
+        patchPlayer(msg.id, { dancing: msg.dancing });
+        break;
+      case "jukebox":
+        this.setState({ jukebox: msg.jukebox, serverClockOffset: msg.serverNow - Date.now() });
+        break;
+      case "jukebox-results": {
+        const search = this.state.jukeboxSearch;
+        if (search?.requestId === msg.requestId) {
+          this.setState({ jukeboxSearch: { ...search, loading: false, results: msg.results ?? [], error: msg.error ?? null } });
+        }
+        break;
+      }
+      case "jukebox-rejected":
+        this.setState({ jukeboxRejection: { reason: msg.reason, at: Date.now() } });
         break;
       case "sit-rejected":
         break;

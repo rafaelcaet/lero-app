@@ -13,6 +13,8 @@ import type { Collection, Db, Document, IndexDescription } from "mongodb";
 import type { Appearance } from "../../src/shared/appearance.ts";
 import { COSTUME_IDS, type CostumeId, type PetKind, type RideKind, type ShopItemId } from "../../src/shared/shop.ts";
 
+export type UserRole = "user" | "admin";
+
 // --- documentos -----------------------------------------------------------
 
 /** `users`: contas de login (e-mail e senha). */
@@ -27,6 +29,12 @@ export interface UserDoc {
   playerKey: string;
   createdAt: Date;
   lastLoginAt: Date | null;
+  /** Ausente = "user". Quem está em ADMIN_EMAILS é admin mesmo sem o campo. */
+  role?: UserRole;
+  /** Conta bloqueada pelo admin: não entra no site nem no jogo. */
+  disabled?: boolean;
+  /** Sessões e ingressos emitidos antes disso não valem mais (logout forçado). */
+  sessionsValidAfter?: Date | null;
 }
 
 /** `players`: perfil de cada jogador (um por chave de navegador). */
@@ -70,7 +78,8 @@ export interface WalletDoc {
 export interface PurchaseDoc {
   _id: string;
   playerKey: string;
-  item: ShopItemId;
+  /** Item da loja ou "jukebox" (sessão de 1 hora na jukebox). */
+  item: ShopItemId | "jukebox";
   pet: PetKind | null;
   price: number;
   /** "new" = aluguel novo; "extend" = mais uma hora num aluguel ativo; "buy" = compra definitiva. */
@@ -117,6 +126,65 @@ export interface SessionDoc {
   durationMs: number | null;
 }
 
+/**
+ * `admin_actions`: o que os admins fizeram (histórico) e, ao mesmo tempo, a fila
+ * de tarefas para o servidor do jogo. O servidor do jogo é o único que mexe nas
+ * carteiras (ele as mantém em memória e regrava no banco), então dar moedas,
+ * expulsar alguém ou apagar um jogador entram aqui como "pending" e ele aplica.
+ * Ações que só mexem na conta (papel, nome, senha) já entram como "done".
+ */
+export type AdminActionType =
+  | "grant-coins"
+  | "set-earning"
+  | "set-role"
+  | "block"
+  | "unblock"
+  | "end-sessions"
+  | "reset-password"
+  | "rename"
+  | "delete-user";
+
+export type AdminActionStatus = "pending" | "processing" | "done" | "failed";
+
+export interface AdminActionDoc {
+  _id: string;
+  type: AdminActionType;
+  status: AdminActionStatus;
+  /** Admin que fez a ação. */
+  actorId: string;
+  actorName: string;
+  /** Conta afetada (null em ajustes gerais, como o ganho por tempo). */
+  targetUserId: string | null;
+  targetName: string | null;
+  targetKey: string | null;
+  /** grant-coins: quantidade (negativa remove). */
+  amount: number | null;
+  /** Texto curto para o histórico (ex.: "admin", "1 a cada 10 segundos"). */
+  detail: string | null;
+  /** grant-coins: saldo depois de aplicar. */
+  coinsAfter: number | null;
+  error: string | null;
+  createdAt: Date;
+  doneAt: Date | null;
+}
+
+/** `settings`: ajustes do jogo editáveis pelo admin (um documento por assunto). */
+export interface EarningSettingsDoc {
+  _id: "earning";
+  coins: number;
+  intervalMs: number;
+  updatedAt: Date;
+  updatedBy: string | null;
+}
+
+export type SettingsDoc = EarningSettingsDoc;
+
+/** A conta aceita uma sessão (ou ingresso do jogo) emitida em `issuedAtMs`? */
+export function accountAccepts(user: Pick<UserDoc, "disabled" | "sessionsValidAfter">, issuedAtMs: number): boolean {
+  if (user.disabled) return false;
+  return !user.sessionsValidAfter || issuedAtMs >= user.sessionsValidAfter.getTime();
+}
+
 export interface Collections {
   users: Collection<UserDoc>;
   players: Collection<PlayerDoc>;
@@ -125,6 +193,8 @@ export interface Collections {
   chatMessages: Collection<ChatMessageDoc>;
   directMessages: Collection<DirectMessageDoc>;
   sessions: Collection<SessionDoc>;
+  adminActions: Collection<AdminActionDoc>;
+  settings: Collection<SettingsDoc>;
 }
 
 export const COLLECTION_NAMES = {
@@ -135,6 +205,8 @@ export const COLLECTION_NAMES = {
   chatMessages: "chat_messages",
   directMessages: "direct_messages",
   sessions: "sessions",
+  adminActions: "admin_actions",
+  settings: "settings",
 } as const satisfies Record<keyof Collections, string>;
 
 export function collections(db: Db): Collections {
@@ -146,6 +218,8 @@ export function collections(db: Db): Collections {
     chatMessages: db.collection<ChatMessageDoc>(COLLECTION_NAMES.chatMessages),
     directMessages: db.collection<DirectMessageDoc>(COLLECTION_NAMES.directMessages),
     sessions: db.collection<SessionDoc>(COLLECTION_NAMES.sessions),
+    adminActions: db.collection<AdminActionDoc>(COLLECTION_NAMES.adminActions),
+    settings: db.collection<SettingsDoc>(COLLECTION_NAMES.settings),
   };
 }
 
@@ -182,6 +256,10 @@ const SPECS: Record<keyof Collections, CollectionSpec> = {
         playerKey: str,
         createdAt: date,
         lastLoginAt: { bsonType: ["date", "null"] },
+        // Fora de `required`: contas antigas não têm os campos.
+        role: { enum: ["user", "admin"] },
+        disabled: { bsonType: "bool" },
+        sessionsValidAfter: { bsonType: ["date", "null"] },
       },
     },
     indexes: USER_INDEXES,
@@ -245,7 +323,7 @@ const SPECS: Record<keyof Collections, CollectionSpec> = {
       properties: {
         _id: str,
         playerKey: str,
-        item: shopItem,
+        item: { enum: [...shopItem.enum, "jukebox"] },
         pet: { enum: [...petKind.enum, null] },
         price: nonNegative,
         kind: { enum: ["new", "extend", "buy"] },
@@ -315,6 +393,58 @@ const SPECS: Record<keyof Collections, CollectionSpec> = {
       { key: { playerKey: 1, connectedAt: -1 }, name: "playerKey_connectedAt" },
       { key: { connectedAt: -1 }, name: "connectedAt" },
     ],
+  },
+  adminActions: {
+    validator: {
+      bsonType: "object",
+      required: ["_id", "type", "status", "actorId", "actorName", "createdAt"],
+      properties: {
+        _id: str,
+        type: {
+          enum: [
+            "grant-coins",
+            "set-earning",
+            "set-role",
+            "block",
+            "unblock",
+            "end-sessions",
+            "reset-password",
+            "rename",
+            "delete-user",
+          ],
+        },
+        status: { enum: ["pending", "processing", "done", "failed"] },
+        actorId: str,
+        actorName: str,
+        targetUserId: { bsonType: ["string", "null"] },
+        targetName: { bsonType: ["string", "null"] },
+        targetKey: { bsonType: ["string", "null"] },
+        amount: { bsonType: ["int", "long", "double", "null"] },
+        detail: { bsonType: ["string", "null"] },
+        coinsAfter: { bsonType: ["int", "long", "double", "null"] },
+        error: { bsonType: ["string", "null"] },
+        createdAt: date,
+        doneAt: { bsonType: ["date", "null"] },
+      },
+    },
+    indexes: [
+      { key: { status: 1, createdAt: 1 }, name: "status_createdAt" },
+      { key: { createdAt: -1 }, name: "createdAt" },
+    ],
+  },
+  settings: {
+    validator: {
+      bsonType: "object",
+      required: ["_id", "updatedAt"],
+      properties: {
+        _id: str,
+        coins: nonNegative,
+        intervalMs: nonNegative,
+        updatedAt: date,
+        updatedBy: { bsonType: ["string", "null"] },
+      },
+    },
+    indexes: [],
   },
 };
 

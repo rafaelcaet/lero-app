@@ -1,12 +1,11 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { createContext, use, useEffect, useState } from "react";
 import type { Session, SessionState } from "@/session/Session";
 import type { Appearance } from "@/shared/appearance";
 import {
   activeRental,
-  COIN_INTERVAL_MS,
-  COINS_PER_INTERVAL,
+  DEFAULT_EARNING,
   isCostumeId,
   isRideKind,
   PET_KINDS,
@@ -14,6 +13,7 @@ import {
   SHOP_ITEMS,
   type OwnedItem,
   type PetKind,
+  type EarningRate,
   type Rental,
   type ShopItem,
   type Wallet,
@@ -42,9 +42,13 @@ function formatRemaining(ms: number): string {
   return h > 0 ? `${h}:${mm}:${String(s).padStart(2, "0")}` : `${mm}:${String(s).padStart(2, "0")}`;
 }
 
-/** Quanto tempo online falta para juntar `missing` moedas. */
-function formatWait(missing: number): string {
-  const minutes = Math.ceil((missing / COINS_PER_INTERVAL) * (COIN_INTERVAL_MS / 60_000));
+/** Ganho por tempo atual (definido pelo admin), para estimar a espera. */
+const EarningContext = createContext<EarningRate>(DEFAULT_EARNING);
+
+/** Quanto tempo online falta para juntar `missing` moedas (null se o ganho por tempo estiver desligado). */
+function formatWait(missing: number, earning: EarningRate): string | null {
+  if (earning.coins <= 0) return null;
+  const minutes = Math.ceil(Math.ceil(missing / earning.coins) * (earning.intervalMs / 60_000));
   return minutes >= 60 ? `≈ ${Math.floor(minutes / 60)} h ${minutes % 60} min` : `≈ ${minutes} min`;
 }
 
@@ -106,105 +110,107 @@ export function ShopModal({ session, state, onClose }: ShopModalProps) {
   };
 
   return (
-    <Backdrop onClose={onClose}>
-      <div
-        role="dialog"
-        aria-modal="true"
-        aria-labelledby="shop-title"
-        className="relative flex max-h-full w-full max-w-md flex-col rounded-2xl border border-grape-800 bg-grape-900 text-grape-200 shadow-2xl"
-      >
-        <button
-          type="button"
-          onClick={onClose}
-          aria-label="Fechar"
-          className="absolute right-3 top-3 rounded-full p-1 text-grape-500 hover:bg-grape-800 hover:text-grape-200"
+    <EarningContext value={state.earning}>
+      <Backdrop onClose={onClose}>
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="shop-title"
+          className="relative flex max-h-full w-full max-w-md flex-col rounded-2xl border border-grape-800 bg-grape-900 text-grape-200 shadow-2xl"
         >
-          <CloseIcon size={18} />
-        </button>
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="Fechar"
+            className="absolute right-3 top-3 rounded-full p-1 text-grape-500 hover:bg-grape-800 hover:text-grape-200"
+          >
+            <CloseIcon size={18} />
+          </button>
 
-        <header className="flex items-center gap-3 border-b border-grape-800 px-5 pb-4 pt-5 pr-12">
-          <span className="rounded-xl bg-amber-500/15 p-2 text-amber-300">
-            <ShopIcon size={22} />
-          </span>
-          <div className="min-w-0 flex-1">
-            <h2 id="shop-title" className="font-display text-xl font-semibold text-grape-50">
-              Loja
-            </h2>
-            <p className="text-xs text-grape-400">{TABS.find((t) => t.id === tab)!.subtitle}</p>
-          </div>
-          {wallet && (
-            <div className="flex items-center gap-1.5 rounded-full bg-grape-800 px-3 py-1">
-              <LerocoinIcon size={18} />
-              <span className="font-display font-semibold tabular-nums text-amber-300">
-                {coinFormat.format(wallet.coins)}
-              </span>
+          <header className="flex items-center gap-3 border-b border-grape-800 px-5 pb-4 pt-5 pr-12">
+            <span className="rounded-xl bg-amber-500/15 p-2 text-amber-300">
+              <ShopIcon size={22} />
+            </span>
+            <div className="min-w-0 flex-1">
+              <h2 id="shop-title" className="font-display text-xl font-semibold text-grape-50">
+                Loja
+              </h2>
+              <p className="text-xs text-grape-400">{TABS.find((t) => t.id === tab)!.subtitle}</p>
             </div>
-          )}
-        </header>
+            {wallet && (
+              <div className="flex items-center gap-1.5 rounded-full bg-grape-800 px-3 py-1">
+                <LerocoinIcon size={18} />
+                <span className="font-display font-semibold tabular-nums text-amber-300">
+                  {coinFormat.format(wallet.coins)}
+                </span>
+              </div>
+            )}
+          </header>
 
-        <div role="tablist" aria-label="Tipo de compra" className="mx-4 mt-4 grid grid-cols-2 gap-1 rounded-xl bg-grape-950/60 p-1">
-          {TABS.map((t) => (
-            <button
-              key={t.id}
-              type="button"
-              role="tab"
-              id={`shop-tab-${t.id}`}
-              aria-selected={tab === t.id}
-              aria-controls="shop-panel"
-              onClick={() => setTab(t.id)}
-              className={`rounded-lg py-1.5 font-display text-sm font-semibold transition-colors ${
-                tab === t.id ? "bg-grape-800 text-amber-200 shadow" : "text-grape-400 hover:text-grape-200"
-              }`}
-            >
-              {t.label}
-            </button>
-          ))}
-        </div>
-
-        {!wallet ? (
-          <p className="p-5 text-sm text-grape-400">
-            {state.status === "open"
-              ? "Este servidor ainda não tem Lerocoins. Atualize o servidor do jogo para usar a loja."
-              : "Conectando ao servidor…"}
-          </p>
-        ) : (
-          <div id="shop-panel" role="tabpanel" aria-labelledby={`shop-tab-${tab}`} className="flex flex-col gap-5 overflow-y-auto p-4">
-            {SECTIONS.map((section) => (
-              <section key={section.title} aria-label={section.title}>
-                <h3 className="mb-2 px-1 font-display text-sm font-semibold text-grape-400">{section.title}</h3>
-                <ul className="flex flex-col gap-3">
-                  {section.items.map((item) =>
-                    tab === "rent" ? (
-                      <ShopRow
-                        key={item.id}
-                        item={item}
-                        wallet={wallet}
-                        now={now}
-                        appearance={appearance}
-                        wear={wearControl(item, wallet)}
-                        rejection={rejection?.item === item.id ? REJECTION_TEXT[rejection.reason] : null}
-                        onRent={() => session.rent(item.id)}
-                      />
-                    ) : (
-                      <BuyRow
-                        key={item.id}
-                        item={item}
-                        wallet={wallet}
-                        now={now}
-                        appearance={appearance}
-                        wear={wearControl(item, wallet)}
-                        rejection={buyRejection?.item === item.id ? REJECTION_TEXT[buyRejection.reason] : null}
-                        onBuy={(pet) => session.buy(item.id, pet)}
-                      />
-                    ),
-                  )}
-                </ul>
-              </section>
+          <div role="tablist" aria-label="Tipo de compra" className="mx-4 mt-4 grid grid-cols-2 gap-1 rounded-xl bg-grape-950/60 p-1">
+            {TABS.map((t) => (
+              <button
+                key={t.id}
+                type="button"
+                role="tab"
+                id={`shop-tab-${t.id}`}
+                aria-selected={tab === t.id}
+                aria-controls="shop-panel"
+                onClick={() => setTab(t.id)}
+                className={`rounded-lg py-1.5 font-display text-sm font-semibold transition-colors ${
+                  tab === t.id ? "bg-grape-800 text-amber-200 shadow" : "text-grape-400 hover:text-grape-200"
+                }`}
+              >
+                {t.label}
+              </button>
             ))}
           </div>
-        )}
-      </div>
-    </Backdrop>
+
+          {!wallet ? (
+            <p className="p-5 text-sm text-grape-400">
+              {state.status === "open"
+                ? "Este servidor ainda não tem Lerocoins. Atualize o servidor do jogo para usar a loja."
+                : "Conectando ao servidor…"}
+            </p>
+          ) : (
+            <div id="shop-panel" role="tabpanel" aria-labelledby={`shop-tab-${tab}`} className="flex flex-col gap-5 overflow-y-auto p-4">
+              {SECTIONS.map((section) => (
+                <section key={section.title} aria-label={section.title}>
+                  <h3 className="mb-2 px-1 font-display text-sm font-semibold text-grape-400">{section.title}</h3>
+                  <ul className="flex flex-col gap-3">
+                    {section.items.map((item) =>
+                      tab === "rent" ? (
+                        <ShopRow
+                          key={item.id}
+                          item={item}
+                          wallet={wallet}
+                          now={now}
+                          appearance={appearance}
+                          wear={wearControl(item, wallet)}
+                          rejection={rejection?.item === item.id ? REJECTION_TEXT[rejection.reason] : null}
+                          onRent={() => session.rent(item.id)}
+                        />
+                      ) : (
+                        <BuyRow
+                          key={item.id}
+                          item={item}
+                          wallet={wallet}
+                          now={now}
+                          appearance={appearance}
+                          wear={wearControl(item, wallet)}
+                          rejection={buyRejection?.item === item.id ? REJECTION_TEXT[buyRejection.reason] : null}
+                          onBuy={(pet) => session.buy(item.id, pet)}
+                        />
+                      ),
+                    )}
+                  </ul>
+                </section>
+              ))}
+            </div>
+          )}
+        </div>
+      </Backdrop>
+    </EarningContext>
   );
 }
 
@@ -430,9 +436,11 @@ function WearToggle({ inUse, onLabel, offLabel, toggle }: WearControl) {
 }
 
 function MissingCoins({ missing }: { missing: number }) {
+  const wait = formatWait(missing, use(EarningContext));
   return (
     <span className="text-xs text-grape-500">
-      Faltam {coinFormat.format(missing)} ({formatWait(missing)})
+      Faltam {coinFormat.format(missing)}
+      {wait && ` (${wait})`}
     </span>
   );
 }

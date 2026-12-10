@@ -1,9 +1,10 @@
 /**
- * Layout do escritório (30 × 20) descrito em código puro, sem Phaser.
+ * Layout do escritório (39 × 20) descrito em código puro, sem Phaser.
  * É a fonte do mapa provisório e também do JSON no formato Tiled
  * (veja `scripts/export-office-map.ts`).
  */
 import { MAP_HEIGHT, MAP_WIDTH } from "../constants.ts";
+import { DANCE_FLOOR_TILES, JUKEBOX_TILES } from "../../shared/jukebox.ts";
 import { Tile, type TileId } from "./tiles.ts";
 
 export type Grid = TileId[][];
@@ -22,6 +23,10 @@ const BLOCKING_OBJECTS: ReadonlySet<TileId> = new Set<TileId>([
   Tile.DESK,
   Tile.PLANT,
   Tile.BOOKSHELF,
+  Tile.JUKEBOX_TL,
+  Tile.JUKEBOX_TR,
+  Tile.JUKEBOX_BL,
+  Tile.JUKEBOX_BR,
 ]);
 
 function grid(fill: TileId): Grid {
@@ -89,7 +94,24 @@ export function createOfficeLayout(): OfficeLayout {
   objects[16][13] = Tile.CHAIR;
   objects[16][14] = Tile.CHAIR;
 
-  // --- Colisões: paredes + objetos bloqueantes ---------------------------
+  // --- Sala da jukebox (direita, entrada pelo lounge) -------------------
+  rect(walls, 29, 1, 1, MAP_HEIGHT - 1, Tile.WALL_TOP); // parede que separa do escritório
+  rect(walls, 29, 15, 1, 2, Tile.EMPTY); // porta
+  const jx = JUKEBOX_TILES.x;
+  const jy = JUKEBOX_TILES.y;
+  objects[jy][jx] = Tile.JUKEBOX_TL;
+  objects[jy][jx + 1] = Tile.JUKEBOX_TR;
+  objects[jy + 1][jx] = Tile.JUKEBOX_BL;
+  objects[jy + 1][jx + 1] = Tile.JUKEBOX_BR;
+  const floor = DANCE_FLOOR_TILES;
+  rect(ground, floor.x, floor.y, floor.w, floor.h, Tile.DANCE_FLOOR);
+  objects[2][30] = Tile.PLANT;
+  objects[2][37] = Tile.PLANT;
+  objects[18][30] = Tile.PLANT;
+  objects[18][37] = Tile.PLANT;
+  rect(objects, 32, 18, 4, 1, Tile.BOOKSHELF);
+
+    // --- Colisões: paredes + objetos bloqueantes ---------------------------
   const collisions = grid(Tile.EMPTY);
   for (let y = 0; y < MAP_HEIGHT; y++) {
     for (let x = 0; x < MAP_WIDTH; x++) {

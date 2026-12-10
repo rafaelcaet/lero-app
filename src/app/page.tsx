@@ -17,7 +17,7 @@ export default function Home() {
         </h1>
         <p className="hidden text-sm text-grape-400 lg:block">
           <kbd className={kbd}>WASD</kbd> ou <kbd className={kbd}>setas</kbd> para andar ·{" "}
-          <kbd className={kbd}>E</kbd> para sentar
+          <kbd className={kbd}>E</kbd> para sentar, dançar e usar a jukebox
         </p>
         <Suspense fallback={<div className="h-9 w-40" />}>
           <AccountMenu />
@@ -35,8 +35,9 @@ export default function Home() {
 /** O jogo só abre com login: a página entrega ao navegador um ingresso para o servidor do jogo. */
 async function Game() {
   const session = await getSession();
-  if (!session) redirect("/login");
-  return <GameRoot name={session.name} ticket={createGameTicket(session)} />;
+  // Sem sessão válida (cookie vencido, conta bloqueada ou excluída): /sair limpa o cookie e vai ao login.
+  if (!session) redirect("/sair");
+  return <GameRoot name={session.name} ticket={createGameTicket(session)} isAdmin={session.role === "admin"} />;
 }
 
 async function AccountMenu() {

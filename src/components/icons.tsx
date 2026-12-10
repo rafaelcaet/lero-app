@@ -233,3 +233,90 @@ export function AudioLinesIcon(props: IconProps) {
     </Stroke>
   );
 }
+
+/** Nota musical (estilo Lucide "music"): jukebox. */
+export function MusicIcon(props: IconProps) {
+  return (
+    <Stroke {...props}>
+      <path d="M9 18V5l12-2v13" />
+      <circle cx="6" cy="18" r="3" />
+      <circle cx="18" cy="16" r="3" />
+    </Stroke>
+  );
+}
+
+export function SearchIcon(props: IconProps) {
+  return (
+    <Stroke {...props}>
+      <circle cx="11" cy="11" r="8" />
+      <path d="m21 21-4.3-4.3" />
+    </Stroke>
+  );
+}
+
+export function PlayIcon(props: IconProps) {
+  return (
+    <Stroke {...props}>
+      <polygon points="6 3 20 12 6 21 6 3" fill="currentColor" />
+    </Stroke>
+  );
+}
+
+export function PauseIcon(props: IconProps) {
+  return (
+    <Stroke {...props}>
+      <rect x="14" y="4" width="4" height="16" rx="1" fill="currentColor" />
+      <rect x="6" y="4" width="4" height="16" rx="1" fill="currentColor" />
+    </Stroke>
+  );
+}
+
+/** Pular para a próxima (estilo Lucide "skip-forward"). */
+export function SkipIcon(props: IconProps) {
+  return (
+    <Stroke {...props}>
+      <polygon points="5 4 15 12 5 20 5 4" fill="currentColor" />
+      <line x1="19" x2="19" y1="5" y2="19" />
+    </Stroke>
+  );
+}
+
+export function PlusIcon(props: IconProps) {
+  return (
+    <Stroke {...props}>
+      <path d="M5 12h14" />
+      <path d="M12 5v14" />
+    </Stroke>
+  );
+}
+
+/** Alto-falante sem som. */
+export function VolumeOffIcon(props: IconProps) {
+  return (
+    <Stroke {...props}>
+      <path d="M11 4.702a.705.705 0 0 0-1.203-.498L6.413 7.587A1.4 1.4 0 0 1 5.416 8H3a1 1 0 0 0-1 1v6a1 1 0 0 0 1 1h2.416a1.4 1.4 0 0 1 .997.413l3.383 3.384A.705.705 0 0 0 11 19.298z" />
+      <line x1="22" x2="16" y1="9" y2="15" />
+      <line x1="16" x2="22" y1="9" y2="15" />
+    </Stroke>
+  );
+}
+
+/** Escudo com check: área de admin (estilo Lucide "shield-check"). */
+export function ShieldIcon(props: IconProps) {
+  return (
+    <Stroke {...props}>
+      <path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z" />
+      <path d="m9 12 2 2 4-4" />
+    </Stroke>
+  );
+}
+
+/** Relógio (estilo Lucide "clock"). */
+export function ClockIcon(props: IconProps) {
+  return (
+    <Stroke {...props}>
+      <circle cx="12" cy="12" r="10" />
+      <path d="M12 6v6l4 2" />
+    </Stroke>
+  );
+}
