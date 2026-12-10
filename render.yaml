@@ -1,0 +1,29 @@
+# Render: servidor do jogo (WebSocket). O site fica na Vercel.
+# Equivalente ao fly.toml. O comando de start está no CMD do Dockerfile.realtime.
+
+services:
+  - type: web
+    name: lero-app
+    runtime: docker
+    dockerfilePath: ./Dockerfile.realtime
+    dockerContext: .
+    # O estado do jogo fica em memória: o plano free hiberna após 15 min sem tráfego
+    # e apagaria tudo. Use um plano pago e uma única instância.
+    plan: starter
+    numInstances: 1
+    # O Render não tem região no Brasil; virginia é a de menor latência para cá.
+    region: virginia
+    healthCheckPath: /health
+    envVars:
+      - key: PORT
+        value: "8080"
+      # Domínio(s) do site, separados por vírgula.
+      - key: ALLOWED_ORIGINS
+        value: https://lero-app-nu.vercel.app
+      - key: MONGODB_DB
+        value: lero
+      # Segredos: o valor é pedido na criação e não fica no repositório.
+      - key: MONGODB_URI
+        sync: false
+      - key: AUTH_SECRET
+        sync: false
