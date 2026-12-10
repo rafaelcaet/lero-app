@@ -105,6 +105,28 @@ canvas {
   animation: phone-pop 0.22s ease-out;
 }
 
+/* Painel do balão de fala subindo a partir do botão "Falar". */
+@keyframes bubble-panel {
+  from { opacity: 0; transform: translateY(8px) scale(0.97); }
+  to   { opacity: 1; transform: none; }
+}
+
+.animate-bubble-panel {
+  animation: bubble-panel 0.16s ease-out;
+  transform-origin: 100% 100%;
+}
+
+/* Contador do balão sacudindo ao bater no limite de caracteres. */
+@keyframes counter-shake {
+  0%, 100% { transform: translateX(0); }
+  25% { transform: translateX(-2px); }
+  75% { transform: translateX(2px); }
+}
+
+.animate-counter-shake {
+  animation: counter-shake 0.18s ease-in-out;
+}
+
 /* Troca de conteúdo da barra lateral (recolhida ↔ expandida). */
 @keyframes sidebar-fade {
   from { opacity: 0; }

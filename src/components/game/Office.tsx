@@ -163,6 +163,9 @@ export function Office({
         {self && !seated && (
           <div className={`absolute z-10 flex items-end gap-2 ${isTouch ? "bottom-32 right-5" : "bottom-4 right-4"}`}>
             <BubbleMenu
+              name={self.name}
+              appearance={self.appearance}
+              costume={self.costume}
               onSay={(text) => session.sayBubble(text)}
               onEmote={(emote) => session.sendEmote(emote)}
               shortcutEnabled={!overlay && !listOpen}
